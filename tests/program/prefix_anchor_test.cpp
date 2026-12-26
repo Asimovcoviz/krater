@@ -10,7 +10,7 @@
 
 using basalt::program::serve::HeldMeet;
 using basalt::program::serve::meet_held;
-using basalt::program::serve::respell_before_media;
+using basalt::program::serve::respell_media;
 using basalt::program::serve::respell_fits;
 using basalt::program::serve::shared_start;
 using basalt::program::serve::slot_cover;
@@ -38,6 +38,12 @@ int64_t cover(const Ids& prompt, const Ids& held, bool respell = true) {
                       shared_start(prompt.data(), (int64_t) prompt.size(), held.data(), (int64_t) held.size()),
                       respell, bytes);
 }
+struct Img {
+    int64_t start = 0;
+    uint64_t hash = 0;
+    bool operator==(const Img&) const = default;
+};
+using Imgs = std::vector<Img>;
 }  // namespace
 
 int run_prefix_anchor_test() {
@@ -54,12 +60,25 @@ int run_prefix_anchor_test() {
         const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 12, 6};
         const HeldMeet m = meet(prompt, held);
         check(m.held == 4 && m.resume == 3 && m.respelled(), "a held text reply meets before the later image");
-        check(respell_before_media(m, 5) && respell_before_media(m, 3) && respell_before_media(m, -1),
-              "an image at or after the resume boundary does not block respelling");
-        check(!respell_before_media(m, 2), "an image before the resume boundary blocks respelling");
+        Imgs moved;
+        check(respell_media(m, Imgs{}, Imgs{{5, 7}}, moved) && moved == Imgs({{6, 7}}), "a later image moves with the prompt's tail");
+        check(respell_media(m, Imgs{}, Imgs{}, moved) && moved.empty(), "a prompt without images moves none");
+        check(!respell_media(m, Imgs{}, Imgs{{2, 7}}, moved), "an image the held conversation does not have blocks respelling");
         Ids out;
         splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
         check(out == Ids({10, 11, 1, 2, 4, 5, 12, 6}), "respelling preserves the later image and the text after it");
+    }
+    {   // a held conversation with a picture between two replies in other pieces, then a second picture
+        const Ids held = {10, 1, 2, 12, 6, 1, 2}, prompt = {10, 3, 12, 6, 3, 12, 11};
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == 7 && m.resume == 5 && m.respelled(), "a held picture matches by its pad id");
+        Ids out;
+        splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        Imgs moved;
+        check(respell_media(m, Imgs{{3, 7}}, Imgs{{2, 7}, {5, 8}}, moved) && moved == Imgs({{3, 7}, {7, 8}}) &&
+                  out[3] == 12 && out[7] == 12, "both pictures lie on their pads after respelling");
+        check(!respell_media(m, Imgs{{3, 9}}, Imgs{{2, 7}, {5, 8}}, moved), "another picture at the same place blocks respelling");
+        check(!respell_media(m, Imgs{{3, 7}, {4, 7}}, Imgs{{2, 7}}, moved), "a held picture the prompt lacks blocks respelling");
     }
     {   // two tokens of the model's one newline pair against the tokenizer's one token
         const Ids held = {10, 5, 5}, prompt = {10, 7, 6};

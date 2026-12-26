@@ -20,6 +20,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     if (save && (int64_t) hist_.size() - pos > kChunk)
         return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "museglimmer: a checkpoint past the session's position"};
+    st.regions.clear();
     st.peer_regions.clear();
     st.further.clear();
     for (int card = 0; card < m_.cut().cards(); ++card) {
@@ -160,7 +161,8 @@ void Session::kv_trim(int64_t positions) {
         graphs_.clear();
         direct_.clear();
         split_graphs_.clear();
-        draft_reset(0);   // the drafter's rings go with the fixed region
+        draft_reset(0);   // the drafter's rings go with the fixed region, the logits too
+        head_rows_ = 0;
     }
     for (int c = 0; c < m_.cut().cards(); ++c) {
         const core::OnDevice on(m_.device_of(c));

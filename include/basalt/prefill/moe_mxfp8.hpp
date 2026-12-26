@@ -10,7 +10,7 @@
 namespace basalt::prefill::mxfp8 {
 
 constexpr int kBlockTokens = 128;   ///< GEMM block rows for MXFP8 weights
-constexpr int kBlockTokensW4 = 96;  ///< GEMM block rows for MXFP4 weights (W4A8)
+constexpr int kBlockTokensW4 = 128;  ///< GEMM block rows for MXFP4 weights (W4A8); Krater: 128, one tile of the matrix-unit kernel (was 96)
 
 /// Bytes of activation planes for `rows` rows of `cols` values (cols a multiple of 128): E4M3 codes [rows][cols],
 /// then UE8M0 block scales [rows][cols / 32] (padded to 16 bytes).
@@ -65,14 +65,23 @@ struct Product {
     float gate_softcap = 0.0f;          ///< > 0: cg * tanh(g / cg) * sigmoid(g) * cu * tanh(u / cu)
     float up_softcap = 0.0f;
     bool w_mxfp4 = false;               ///< the weights in MXFP4 blocks (17 bytes a 32 values), the plain product only
+    bool w_by_cols = false;             ///< with w_mxfp4: the column form (basalt/kernels/mxfp4_col.hpp), not with relu2_act
     /// The plain product's rows through the squared ReLU with a tanh soft clamp, h = max(c tanh(y / c), 0)^2 (c =
     /// relu2_cap), rounded into MXFP8 activation planes of `relu2_rows` rows of w_rows values (act_bytes(relu2_rows,
     /// w_rows)) in place of dst: the same planes as the FP32 rows followed by quantize_tokens.
     void* relu2_act = nullptr;
     int64_t relu2_rows = 0;
     float relu2_cap = 0.0f;
+    bool scalar_check = false;          ///< Krater, HIP: the plain scalar kernel, the reference of the parity checks (slow)
+    /// Krater, a test: the plain matrix-unit product over MXFP8 weights leaves kTraceWords words a work group in host memory (grid
+    /// order, trace_groups()): 1 + its blocks as read, the row bounds, its rows, the 64-column steps its first and last wave
+    /// began, 1 at the end, and the hardware unit it ran on (HW_ID1).
+    volatile uint32_t* trace = nullptr;
 };
 
 void run(const Product& p, void* stream);
+
+constexpr int kTraceWords = 8;
+int64_t trace_groups(const Product& p);
 
 }  // namespace basalt::prefill::mxfp8

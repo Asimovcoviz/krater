@@ -58,9 +58,17 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
                     void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
+/// Krater: `bytes` (rounded up to 16, both sides aligned to 16) between the card and mapped host memory, past the copy engine.
+void carry(void* dst, const void* src, size_t bytes, void* stream);
+/// Krater: row i of `src` [n][width] (device-readable host memory) to row to[i] of `out`.
+void scatter_rows(const float* src, const int32_t* to, int n, int width, float* out, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
+/// Krater: out[r] = bf16(rms(x[r])), a mixer's input kept for a fused MTP block; [rows][stride] of `width` values.
+void tap_store(const float* x, float eps, int rows, int width, uint16_t* out, int64_t stride, void* stream);
+/// Krater: out[r] = [taps[r][0] | taps[r][1] | rms(h[r])], 3 * width values a row.
+void tap_concat(const uint16_t* taps, const float* h, float eps, int rows, int width, float* out, void* stream);
 /// out[r] = [rms(e[r]) * we | rms(h[r]) * wh]: the MTP block's input before its projection (e, h of `width` values).
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
                 float* out, void* stream);
@@ -134,7 +142,7 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 /// `warm`, while some pair waits on the host, more blocks pull `warm_bytes` from `warm` into L2 (the next weights to read).
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
-               size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
+               size_t warm_bytes = 0, const PeerLink& link = PeerLink{}, uint32_t* waited = nullptr);
 
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 

@@ -109,6 +109,10 @@ struct Prefill::Run::Chunk::Experts {
     // MXFP8 experts: the FP8 block-scaled tensor cores at every chunk size, read in place from the blobs
     // (expert_mx8.cpp); the streamed walk's layers grouped on the GPU with no host sync, like the flat NVFP4 path
     const bool mx8_l = mmq_plan().mx8_any && mmq_plan().mx8[(size_t) l];
+    // Krater: the layer's experts together in the grouped kernels (expert_fp4.cpp kr_flush)
+    // (no 64-row tiles, so FP4_MIN_TOKENS is not theirs)
+    const bool kr_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 && mmq_ut == GGML_TYPE_NVFP4 &&
+                      lay.fmt[(size_t) l].tail != 0 && !stream_all && !ppc && T <= krater_group_max() && T <= m.T && m.kr_scr != nullptr && m.kr_host != nullptr;
     const bool mx8_flat_l = mx8_l && stream_all && !ppc && fused::built();
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
     // CPU share: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm) run on a thread that
@@ -132,6 +136,8 @@ struct Prefill::Run::Chunk::Experts::Group {
     const uint8_t* other_card(int32_t e);
     bool stage_one(size_t j);
     void fp4_flush();
+    void kr_flush(size_t j1);
+    bool compute_kr(size_t j, const uint8_t* blob_dev, int slot);
     void mx8_flush();
     void flush();
     bool compute(size_t j, const uint8_t* blob_dev, int slot);
@@ -205,6 +211,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::mmq_ut)& mmq_ut = experts.mmq_ut;
     decltype(Experts::fp4_l)& fp4_l = experts.fp4_l;
     decltype(Experts::mx8_l)& mx8_l = experts.mx8_l;
+    const bool kr_l = experts.kr_l;
     decltype(Experts::fused_nat)& fused_nat = experts.fused_nat;
     decltype(Experts::fused_l)& fused_l = experts.fused_l;
     decltype(Experts::peer_now)& peer_now = experts.peer_now;
@@ -242,7 +249,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     // The staged and resident walk's MMQ groups read their experts in place, through a table of matrix pointers
     // (mmq::point_group), where no product reads a byte past a matrix's last row; a slot of the staging ring is given
     // back after the group's down product.
-    const bool in_place = use_mmq && !fp4_l && !stream_all && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
+    const bool in_place = use_mmq && !fp4_l && !kr_l && !stream_all && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
                           mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_ut, N) == 0 &&
                           mmq::read_past_bytes(mmq_dt, FF) == 0;
     mmq::GatherGroup gg;
@@ -252,6 +259,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     const uint8_t* fp4_blob[MMQ_GROUP];
     size_t fp4_j0 = 0;
     int fp4_n = 0;
+    size_t kr_j0 = 0;   // the first expert of the open group (kr_l)
 };
 
 }  // namespace basalt::prefill

@@ -112,6 +112,13 @@ void advise_dontneed(int fd, uint64_t off, uint64_t bytes);
 /// -1 where the platform gives no such descriptor, which is the caller's signal to read the same bytes some other
 /// way. `close_fd` lets go of it on both platforms.
 int open_unbuffered(int fd);
+/// LOCAL PATCH (Windows): whether a start reads its pack through the file cache, ahead of the loader (read_ahead below).
+/// BASALT_LOAD_CACHED=0 keeps upstream's unbuffered loader reads.
+bool load_cached();
+/// LOCAL PATCH (Windows): reads the whole file into the file cache on background threads (8 sequential streams of 2 MiB: the
+/// drive's full rate, where the loader's 16 MiB unbuffered reads get well under half), while the start does other work. Stops 4 GiB
+/// short of the memory available. One file at a time; joined at exit.
+void read_ahead(const std::string& path);
 
 /// The same for a path: the descriptor `open_unbuffered(fd)` would give for an already-open file, opened from the
 /// path in the first place. -1 where the platform gives no such descriptor, and the caller opens the file ordinarily

@@ -133,8 +133,10 @@ class Service:
         return row
 
     def think_close_id(self) -> int:
-        """The token id that closes a thinking block (`</think>`): one token in this vocabulary."""
-        ids = self.tok.encode("</think>", parse_special=True)
+        """The token id that closes a thinking block (the dialect's tag if it is one token, else `</think>`)."""
+        ids = self.tok.encode(self.dialect.reasoning_close.strip() or "</think>", parse_special=True)
+        if len(ids) != 1:
+            ids = self.tok.encode("</think>", parse_special=True)
         if not ids:
             raise ValueError("thinking_temperature: </think> does not encode to any token")
         return int(ids[-1])

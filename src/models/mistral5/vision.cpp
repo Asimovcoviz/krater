@@ -3,7 +3,10 @@
 // from page-locked RAM.
 #include "models/mistral5/vision.hpp"
 
+#include "basalt/core/device_take_local.hpp"
+#include "basalt/kernels/bf16_mx.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/mistral5/pack.hpp"
@@ -12,7 +15,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::mistral5 {
@@ -167,6 +172,7 @@ struct ImageEncoder::Impl {
         r.k = (uint16_t*) take((uint64_t) n * W * 2);
         r.v = (uint16_t*) take((uint64_t) n * W * 2);
         r.big_bytes = std::max<uint64_t>((uint64_t) n * 3 * W * 4, (uint64_t) heads * std::min(n, kQueryBlock) * n * 6);
+        r.big_bytes = std::max<uint64_t>(r.big_bytes, kernels::bf16_mx_attention_scratch(n, heads, hd));
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * 3 * patch * patch * 4 * 2);
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * (E + 1024) * 4);
         r.big = take(r.big_bytes);
@@ -283,7 +289,7 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
 }
 
 bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, const float* end, std::vector<float>& rows,
-                          int& n_rows, std::string& err) {
+                          int& n_rows, std::string& err, const std::function<bool()>& more_room) {
     if (!impl_) {
         err = "no image encoder";
         return false;
@@ -303,7 +309,7 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, c
     std::vector<float> planar;
     preprocess(img, p, planar);
     std::vector<float> cells;
-    if (!run(planar, p, cells, err)) return false;
+    if (!run(planar, p, cells, err, more_room)) return false;
     const int E = impl_->E;
     n_rows = p.block_rows();
     rows.resize((size_t) n_rows * E);
@@ -317,7 +323,8 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, c
     return true;
 }
 
-bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& out, std::string& err) {
+bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& out, std::string& err,
+                       const std::function<bool()>& more_room) {
     const Impl& m = *impl_;
     const int gx = p.cols * 2, gy = p.rows * 2, n = gx * gy, W = m.W, F = m.F, E = m.E, H = m.heads, hd = m.hd;
     const int pp = 3 * m.patch * m.patch, nm = n / 4;
@@ -330,23 +337,47 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     cudaStream_t s = nullptr, cs = nullptr;
     cudaEvent_t ready[2] = {}, freed[2] = {};
     cublasHandle_t blas = nullptr;
-    bool ok = cuda_ok(cudaMalloc((void**) &base, r.bytes), "the encoder's buffers", err) &&
-              cuda_ok(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream", err) &&
+    bool ok = cuda_ok(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream", err) &&
               cuda_ok(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "stream", err);
     for (int i = 0; ok && i < 2; ++i)
         ok = cuda_ok(cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming), "event", err) &&
              cuda_ok(cudaEventCreateWithFlags(&freed[i], cudaEventDisableTiming), "event", err);
     ok = ok && blas_ok(cublasCreate(&blas), "cublasCreate", err);
+    if (ok) {   // Krater: work buffers that lie on the card, not in host memory (device_take_local.hpp)
+        std::vector<void*> owned;
+        bool local = true;
+        base = (uint8_t*) core::device_take_local(owned, r.bytes, ok, local, s, more_room ? 2 : 4);
+        if ((!ok || !local) && more_room && more_room()) {
+            if (base) cudaFree(base);
+            else (void) cudaGetLastError();
+            owned.clear();
+            ok = local = true;
+            base = (uint8_t*) core::device_take_local(owned, r.bytes, ok, local, s);
+        }
+        if (!ok) err = "no room on the card for the encoder's buffers", base = nullptr;
+    }
     if (ok) {
         r = m.carve(base, n);
         cublasSetStream(blas, s);
         cublasSetWorkspace(blas, r.ws, kCublasWorkspace);
         cublasSetMathMode(blas, CUBLAS_DEFAULT_MATH);
     }
+    const bool clocked = std::getenv("BASALT_KRATER_VISION_TIME") != nullptr;   // measuring: ms a stage, the stream waited for
+    double tm[8] = {}; auto t_last = std::chrono::steady_clock::now();
+    auto tick = [&](int k) {
+        if (!clocked) return;
+        cudaStreamSynchronize(s);
+        const auto t = std::chrono::steady_clock::now();
+        tm[k] += std::chrono::duration<double, std::milli>(t - t_last).count(); t_last = t;
+    };
+    tick(7);
     const float one = 1.f, zero = 0.f;
     // Y[rows][out] (+)= X[rows][in] . Wt[out][in]^T; X, Wt of type `in_t`, Y of type `out_t`
     auto linear = [&](const void* X, const void* Wt, void* Y, int rows_, int in, int outn, cudaDataType in_t,
                       cudaDataType out_t, bool accumulate) {
+        if (ok && in_t == CUDA_R_16BF && out_t == CUDA_R_32F &&
+            kernels::bf16_mx_product((const uint16_t*) Wt, outn, in, (const uint16_t*) X, nullptr, rows_, (float*) Y, outn, s, accumulate))
+            return true;
         return ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
                                           accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                              "an encoder product", err);
@@ -375,17 +406,21 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                                "the patch embedding", err);
             if (ok) kernels::rms_norm_rows(pl, (const float*) (r.globals + m.g_ln_pre), r.x, n, W, m.eps, s);
         }
+        tick(0);
         for (int l = 0; ok && l < m.layers; ++l) {
             const int b = l & 1;
             cudaStreamWaitEvent(s, ready[b], 0);
+            tick(1);
             const uint8_t* L = r.layer[b];
             const uint16_t* qkv_w = (const uint16_t*) (L + m.ls.qkv);
             float* qkv = (float*) r.big;
             v_rms_bf16(r.x, (const float*) (L + m.ls.attn_norm), n, W, m.eps, r.h, s);
             if (!linear(r.h, qkv_w, qkv, n, W, 3 * W, CUDA_R_16BF, CUDA_R_32F, false)) break;
+            tick(2);
             v_qkv_rope(qkv, n, gx, H, hd, m.theta, r.q, r.k, r.v, s);
-            // attention a block of queries at a time: scores [H][qb][n] fp32, then probabilities BF16 after them
-            for (int q0 = 0; ok && q0 < n; q0 += kQueryBlock) {
+            const bool mx = kernels::bf16_mx_attention(r.q, r.k, r.v, n, H, hd, 1.f / std::sqrt((float) hd), r.h, r.big, s);
+            tick(3);
+            for (int q0 = 0; !mx && ok && q0 < n; q0 += kQueryBlock) {
                 const int qb = std::min(kQueryBlock, n - q0);
                 float* sc = (float*) r.big;
                 uint16_t* pr = (uint16_t*) (r.big + (uint64_t) H * qb * n * 4);
@@ -395,11 +430,14 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                                                         (long long) qb * n, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                              "the encoder's scores", err);
                 if (!ok) break;
+                tick(3);
                 v_softmax_bf16(sc, (int64_t) H * qb, n, pr, s);
+                tick(4);
                 ok = blas_ok(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, hd, qb, n, &one, r.v, CUDA_R_16BF, W, hd,
                                                         pr, CUDA_R_16BF, n, (long long) qb * n, &zero, r.h + (size_t) q0 * W,
                                                         CUDA_R_16BF, W, hd, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                              "the encoder's attention", err);
+                tick(5);
             }
             if (!linear(r.h, L + m.ls.out, r.x, n, W, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
             v_rms_bf16(r.x, (const float*) (L + m.ls.ffn_norm), n, W, m.eps, r.h, s);
@@ -413,6 +451,7 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                 v_swiglu(gu, rc, F, act, s);
                 if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
             }
+            tick(6);
             cudaEventRecord(freed[b], s);
             if (ok && l + 2 < m.layers) fetch(l + 2);
         }
@@ -434,6 +473,7 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
         err = e.what();
         ok = false;
     }
+    if (clocked) basalt::log::info("basalt mistral5", "IMAGE n %d layers %d heads %d: input %.0f, wait %.0f, qkv %.0f, scores %.0f, softmax %.0f, values %.0f, MLP %.0f ms", n, m.layers, H, tm[0], tm[1], tm[2], tm[3], tm[4], tm[5], tm[6]);
     if (s) cudaStreamSynchronize(s);
     if (cs) cudaStreamSynchronize(cs);
     if (blas) cublasDestroy(blas);

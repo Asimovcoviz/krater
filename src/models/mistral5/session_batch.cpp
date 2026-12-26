@@ -112,8 +112,8 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
     if (i == 0) {   // the leader: the experts' copies behind the window, its choices to the host for the next one
+        m_.experts()->end_window(v.w.rows, v.stream, true);
         m_.experts()->issue_copies();
-        m_.experts()->end_window(v.w.rows, v.stream);
     }
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
     win_pos_ = r.pos;
@@ -123,6 +123,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;
     const int h = v.head[i];
     head_rows_ = h;
+    late_ = listed_ = false;
     if (h == 0) return;
     const size_t V = (size_t) g_.n_vocab;
     cudaMemcpyAsync(logits_, m_.batch().logits + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4,

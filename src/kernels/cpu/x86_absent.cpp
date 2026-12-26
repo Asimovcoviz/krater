@@ -97,6 +97,7 @@ void mxfp4_512_gu_rows(const uint8_t*, size_t, size_t, int, const SwiGlu&, const
                        int) {
     absent("mxfp4_512_gu_rows");
 }
+void mxfp4_512_down_cols(const uint8_t*, int, const void* const*, int, float* const*, int, int) { absent("mxfp4_512_down_cols"); }
 void mxfp4_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("mxfp4_512_down_rows");
 }

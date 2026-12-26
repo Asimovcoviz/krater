@@ -52,6 +52,7 @@ void Prefill::release() {
         impl_->ple_emb_host[b] = nullptr;
     }
     if (impl_->copy) { cudaStreamDestroy(impl_->copy); impl_->copy = nullptr; }
+    if (impl_->kr_host) { cudaFreeHost(impl_->kr_host); impl_->kr_host = impl_->kr_dev = nullptr; }
     if (impl_->grp_host) { cudaFreeHost(impl_->grp_host); impl_->grp_host = impl_->grp_dev = nullptr; }
     if (impl_->cpu_x) { cudaFreeHost(impl_->cpu_x); impl_->cpu_x = nullptr; impl_->cpu_x_n = 0; }
     if (impl_->cpu_rows) { cudaFreeHost(impl_->cpu_rows); impl_->cpu_rows = nullptr; impl_->cpu_rows_n = 0; }
@@ -157,6 +158,17 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (!m.ple_go && cudaEventCreateWithFlags(&m.ple_go, cudaEventDisableTiming) != cudaSuccess) ok = false;
         m.ple_rows[b].resize(T * basalt::kernels::PLE_N_HEADS);
     }
+    if (krater_group_max() > 0 && m.kr_host == nullptr && !g.dense()) {   // per layer: the experts' addresses, then the group counts
+        void *h = nullptr, *d = nullptr;
+        if (cudaHostAlloc(&h, (size_t) (g.n_layers * g.n_expert) * 12, cudaHostAllocMapped) == cudaSuccess &&
+            cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess) {
+            m.kr_host = (int32_t*) h;
+            m.kr_dev = (int32_t*) d;
+        } else {
+            if (h) cudaFreeHost(h);
+            cudaGetLastError();
+        }
+    }
     if (m.guess_host == nullptr) {   // the routing guess of a chunk below stream_all_min(), outside the loan
         const int64_t rows = std::min<int64_t>(chunk, stream_all_min() - 1) * K;
         void* hd = nullptr;
@@ -194,10 +206,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     o.cap = borrow_bytes;
     o.owned = &m.owned;
     {
-        uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
-        void* ws = o.take<uint8_t>(GEMM_WS, ok);
+        uint16_t* gs = o.take<uint16_t>((size_t) gemm_scratch(T), ok);
+        void* ws = o.take<uint8_t>(gemm_ws(T), ok);
         if (!ok) { err = "prefill: GEMM scratch does not fit"; return false; }
-        if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, GEMM_WS, err)) return false;
+        if (!m.gemm.init_external(stream, gs, gemm_scratch(T), ws, gemm_ws(T), err)) return false;
     }
     if (!carve(T, &o)) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";

@@ -91,7 +91,7 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
     };
     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
     Ops ops{*this, w, kd, st};
-    upload_positions(cpos_h_, cpos_, rows, pos0, st);
+    fill_positions(cpos_, rows, pos0, st);
     wg::norm_pack(dacc_, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact_, tmp_, tmp_ + (size_t) rows * kd, cpos_, rows, ds.dk.data(),
                                   ds.dv.data(), pos0, ds.cells, st);
@@ -101,7 +101,7 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
 void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s) {
     if (!ds_) return;
     DraftScratch& d = x_->draft;
-    upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
+    fill_positions(d.cpos, n, pos, s);
     commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
 }
 
@@ -122,7 +122,10 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (!ds_) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
     DraftState& ds = *ds_;
     if (ds.pending == 0) return {};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the drafter failed"};
+    const bool marked = ds.marked;
+    ds.marked = false;
+    if ((marked ? polled(ds.wait) : core::window_sync::host_sync(stream_)) != cudaSuccess) return {model::Status::Error, "museglimmer: the drafter failed"};
+    core::KraterTime::get().window_end("basalt museglimmer", stream_, 20);
     if (ds.tree_ready) {
         // a solo window: the whole tree (a row costs a window about 1% of a plain step's time, less than a node far down
         // a likely path is worth), its nodes marked as a tree's by the chance 2: the window takes them all, and its verify

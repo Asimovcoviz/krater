@@ -4,7 +4,10 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at llama.cpp commit
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
+#include "basalt/kernels/mxfp4_col.hpp"
+#include "basalt/kernels/mxfp4_up.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -33,6 +36,7 @@
 #include <cstdlib>
 #include <type_traits>
 #include "basalt/log.hpp"
+#include "basalt/core/krater_time.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -64,6 +68,10 @@ __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t s = v ^ p << 7;
     return s * 0x01010101;
 }
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
+// the value of the first lane of each four (DPP quad_perm 0,0,0,0)
+__device__ __forceinline__ uint32_t kr_quad0(uint32_t v) { return __builtin_amdgcn_update_dpp(0u, v, 0x00, 0xf, 0xf, true); }
+#endif
 __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
     const uint32_t* table32 = (const uint32_t*) table;
 #if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
@@ -71,8 +79,9 @@ __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_
     const uint32_t t0 = table32[0], t1 = table32[1], t2 = table32[2], t3 = table32[3];
     const uint32_t lo_sel = u & 0x07070707u;
     const uint32_t hi_sel = (u >> 4) & 0x07070707u;
-    const uint32_t lo_m   = ((u >> 3) & 0x01010101u) * 0xFFu;
-    const uint32_t hi_m   = ((u >> 7) & 0x01010101u) * 0xFFu;
+    // selector bytes 0x0c / 0x0d are the constants 0x00 / 0xff: the sign masks without a 32-bit multiply
+    const uint32_t lo_m   = __builtin_amdgcn_perm(0u, 0u, ((u >> 3) & 0x01010101u) | 0x0C0C0C0Cu);
+    const uint32_t hi_m   = __builtin_amdgcn_perm(0u, 0u, ((u >> 7) & 0x01010101u) | 0x0C0C0C0Cu);
     const uint32_t low0   = __builtin_amdgcn_perm(t1, t0, lo_sel);
     const uint32_t high0  = __builtin_amdgcn_perm(t3, t2, lo_sel);
     const uint32_t low1   = __builtin_amdgcn_perm(t1, t0, hi_sel);
@@ -1594,7 +1603,7 @@ __device__ __forceinline__ void row_dot_multi(const uint8_t* row, const block_q8
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const uint32_t dp = __shfl_sync(0xffffffffu, d_pack[i], lane & ~3);
+            const uint32_t dp = kr_quad0(d_pack[i]);
             typename S::W w;
             w.v[0] = get_int_from_table_16((int) q64[i][0], kvalues_fp4);
             w.v[1] = get_int_from_table_16((int) q64[i][1], kvalues_fp4);
@@ -2705,7 +2714,6 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
         const int iqs = t & 3;
         const int kbx0 = t >> 2;
         const bool d_leader = (iqs == 0);
-        const int shfl_src = (threadIdx.x & 31) & ~3;
         const block_nvfp4* base = (const block_nvfp4*) row;
         v2u32_a4 q64[4];
         uint32_t d_pack[4];
@@ -2717,7 +2725,7 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const uint32_t dp = __shfl_sync(0xffffffffu, d_pack[i], shfl_src);
+            const uint32_t dp = kr_quad0(d_pack[i]);
             typename S::W w;
             w.v[0] = get_int_from_table_16((int) q64[i][0], kvalues_fp4);
             w.v[1] = get_int_from_table_16((int) q64[i][1], kvalues_fp4);
@@ -3662,6 +3670,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
         case 46: return (size_t) (n / 128) * sizeof(block_mxfp8);
         case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
+        case kNativeI8Row: return (size_t) n;   // the codes; the row scales follow all rows
         default: return 0;
     }
 }
@@ -3962,7 +3971,14 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     const NativeExpertLayout& Lg = Lh;
     const dim3 ggu((unsigned) ((2 * Lg.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
-    if (g_exp_phase != 2) {
+    // Krater: a gateless MXFP4 expert's product and activation in one launch
+    const bool fused = ACT == Act::Relu2 && !v1 && !g_old_kernels && L.gu_type == 39 && L.up_type == 39 &&
+                       L.up_row == (size_t) L.n_embd / 32 * 17 && mxfp4_up_relu2_fits(L.n_ff, L.n_embd);
+    if (g_exp_phase != 2 && fused) {
+        mxfp4_up_relu2(grp_ptr, grp_start, n_groups, ent_tok, X, L.up_off, L.n_ff, L.n_embd, L.relu2_cap, cap_groups, hq, stream);
+        if (auto& z = basalt::core::KraterTime::get(); z.fine()) z.event("x up", s);
+    }
+    if (g_exp_phase != 2 && !fused) {
     if (ACT == Act::Relu2 && (L.up_type != L.gu_type || L.n_ff % 64 != 0)) {
         basalt::log::error("basalt", "native_expert_grouped: a gateless expert needs one type and n_ff %% 64 == 0");
         std::exit(1);
@@ -3994,6 +4010,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         default: basalt::log::error("basalt", "native_expert_grouped: gate/up type %d", L.gu_type); std::exit(1);
     }
     check("native_expert_grouped/gu");
+    if (auto& z = basalt::core::KraterTime::get(); z.fine()) z.event("x up", s);
     const int64_t n_ffk = down_k(L.d_type, L.n_ff);
     if (n_ffk != L.n_ff && ACT != Act::Gelu) {
         basalt::log::error("basalt", "native_expert_grouped: an MXFP8 down at n_ff %lld needs the GELU gate", (long long) L.n_ff);
@@ -4041,8 +4058,17 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                                                                                 (int) L.n_ff, hq);
     }
     check("native_expert_grouped/swiglu");
+    if (auto& z = basalt::core::KraterTime::get(); z.fine()) z.event("x activation", s);
     }
     if (g_exp_phase == 1) return;
+    if (L.down_by_cols) {
+        if (ACT != Act::Relu2 || !mxfp4_down_col_fits(L.n_embd, L.n_ff)) {
+            basalt::log::error("basalt", "native_expert_grouped: no down kernel by columns for this layout");
+            std::exit(1);
+        }
+        mxfp4_down_col(grp_ptr, grp_start, n_groups, ent_dst, hq, L.down_off, cap_groups, out, stream);
+        return;
+    }
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     if (!v1 && !g_old_kernels && L.d_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0) {
@@ -4090,6 +4116,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         grouped_impl<Act::Plain>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch,
                                  out, stream, grid_groups, 0.0f);
 }
+
+#include "krater_moe.cuh"
+#include "krater_prefill.cuh"
 
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,

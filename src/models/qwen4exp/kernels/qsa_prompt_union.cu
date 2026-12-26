@@ -11,14 +11,17 @@
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/krater_pp.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 
 #include "basalt/gpu/runtime.hpp"
 #include "basalt/gpu/hip_mma.cuh"
+#include "../../../kernels/cuda/fp4_cvt.cuh"   // LOCAL PATCH: e2m1x8_f16x2, nv4_scale_pair for the NVFP4 rows on gfx11
 #if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -158,9 +161,46 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
 __device__ __forceinline__ float bf_lo(unsigned w) { return __uint_as_float(w << 16); }
 __device__ __forceinline__ float bf_hi(unsigned w) { return __uint_as_float(w & 0xffff0000u); }
 
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+// LOCAL PATCH (gfx11): NVFP4 K/V rows in the union kernel. A row is 144 bytes: 8 blocks of two E4M3 scales and 16 code
+// bytes, byte j holding dim j (low nibble) and dim 16 + j (high nibble). One call decodes 16 dims of block b, [o, o + 8)
+// and [16 + o, 16 + o + 8) with o = 0 or 8, straight from the pool into the FP16 tile row (r < 0: zeros). code x scale is
+// exact in FP16. K/V are stored rotated, so q arrives rotated and the caller turns the output back.
+constexpr int UNV4_ROWB = 144;
+__device__ __forceinline__ void nv4_decode16(const uint8_t* pool, long long r, int b, int o, uint16_t* dec_row, int row) {
+    unsigned lo[4] = {0u, 0u, 0u, 0u}, hi[4] = {0u, 0u, 0u, 0u};
+    if (r >= 0) {
+        const uint8_t* blk = pool + (size_t) r * UNV4_ROWB + b * 18;
+        const uint32_t db = *reinterpret_cast<const uint16_t*>(blk);
+        uint32_t w[2];
+        __builtin_memcpy(w, blk + 2 + o, 8);
+        const __half2 sc = nv4_scale_pair(db);
+        const uint32_t sb = *reinterpret_cast<const uint32_t*>(&sc);
+        const uint32_t s0 = (sb & 0xffffu) * 0x10001u, s1 = (sb >> 16) * 0x10001u;
+        const __half2 sl = *reinterpret_cast<const __half2*>(&s0), sh = *reinterpret_cast<const __half2*>(&s1);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            uint32_t d[4];
+            e2m1x8_f16x2(w[i], d);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const uint32_t a0 = __byte_perm(d[2 * j], d[2 * j + 1], 0x5410), a1 = __byte_perm(d[2 * j], d[2 * j + 1], 0x7632);
+                const __half2 v0 = __hmul2(*reinterpret_cast<const __half2*>(&a0), sl);
+                const __half2 v1 = __hmul2(*reinterpret_cast<const __half2*>(&a1), sh);
+                lo[2 * i + j] = *reinterpret_cast<const uint32_t*>(&v0);
+                hi[2 * i + j] = *reinterpret_cast<const uint32_t*>(&v1);
+            }
+        }
+    }
+    *reinterpret_cast<uint4*>(dec_row + swz(row, b * 32 + o)) = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+    *reinterpret_cast<uint4*>(dec_row + swz(row, b * 32 + 16 + o)) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+}
+#endif
+
 // ---- the union of a tile's selections: ascending blocks, a byte of membership per cell ----
 __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
-                                                    int n_q, int cap, int limit, UnionTile* __restrict__ tiles) {
+                                                    int n_q, int cap, int limit, UnionTile* __restrict__ tiles,
+                                                    int* __restrict__ part_done, int n_kv_heads) {
     __shared__ unsigned bits[UWORDS];
     __shared__ int pre[UWORDS];
     __shared__ int wsum[8], wmax[8];
@@ -169,6 +209,7 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
     const int n = q < n_q ? __ldg(steps + (size_t) q * kStepCount + kStepWidth) : 0;
     const int32_t* my = ids + (size_t) q * cap;
     UnionTile& tile = tiles[blockIdx.x];
+    if (part_done && t < n_kv_heads) part_done[(size_t) blockIdx.x * n_kv_heads + t] = 0;
     int hi = n > 0 ? __ldg(my + n - 1) >> 2 : -1;
     if (lane == 0) wmax[w] = hi;
     __syncthreads();
@@ -942,6 +983,18 @@ __global__ void __launch_bounds__(256, 1)
     }
 }
 
+// Krater (gfx11): a short chunk has few tiles, and each CTA walks its union one stage after the other, waiting on VRAM
+// each time. `n` CTAs share a (tile, KV head)'s walk, each a run of stages; every CTA stores its unnormalized rows, log2
+// maximum and sum, and the last one to finish merges them (the softmax of the parts' maxima) and runs the epilogue.
+typedef float wmma_v8f32_u __attribute__((ext_vector_type(8), aligned(4)));
+struct UnionParts {
+    float* state;   // [group][head][part][kPartFloats]
+    int* done;      // [group][head]: finished CTAs (zeroed by union_kernel)
+    int n;          // 1: off
+};
+constexpr int kPartRow = 16 * 8 + 2;            // a thread's acc, mx, sum
+constexpr int kPartFloats = 128 * kPartRow;
+
 // ---- the attention over a tile's union: one CTA per (tile, KV head), a warp per query ----
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 constexpr int UTHREADS_GFX12 = 128;   // 4 warps/CTA, 2 queries per warp -> 100% full 16x16x16 WMMA (16 cols = 2 queries x 8 heads)
@@ -958,7 +1011,9 @@ constexpr int UMIN_BLOCKS_GFX12 = 1;
 template <bool Q8>
 struct UnionSmemGfx12 {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    static constexpr int N = 32;             // 16.2 KiB LDS on RDNA4 (fused global->LDS), 25 KiB on other HIP archs
+    static constexpr int N = 32;             // 16.2 KiB LDS on RDNA4/RDNA3 FP16, 25 KiB on RDNA3 Q8
+    int rows[N];
+    unsigned mask[N / 4];
     struct {
         alignas(16) uint16_t dec[Q8 ? N * 256 : 2 * N * 256];
 #if !defined(__gfx1200__) && !defined(__gfx1201__)
@@ -978,16 +1033,20 @@ struct UnionSmemGfx12 {
         } c;
         alignas(16) uint16_t queries[8 * UHEADS * 256];
     };
-#endif
     int rows[N];
     unsigned mask[N / 4];
+#endif
 };
 
-template <bool Q8, bool GATE, bool BF>
+template <bool Q8, bool GATE, bool BF, bool NV4 = false>
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+__global__ void __launch_bounds__(UTHREADS_GFX12, UMIN_BLOCKS_GFX12)
+#else
 __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
+#endif
     union_attn_gfx12_kernel(const void* __restrict__ q, QsaAttnPools p, const UnionTile* __restrict__ tiles, int n_q,
                       int n_kv_heads, int page_size, float* __restrict__ attn, const void* __restrict__ qfull,
-                      uint16_t* __restrict__ o16, RowQ rq) {
+                      uint16_t* __restrict__ o16, RowQ rq, UnionParts up) {
     using S = UnionSmemGfx12<Q8>;
     constexpr int N = S::N;
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -1143,8 +1202,20 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
         }
     };
 #else
+    // NV4: nothing is staged, expand_nv4 decodes the stage's rows from the pool
+    auto expand_nv4 = [&](bool key) {
+        if constexpr (NV4) {
+            const uint8_t* pool = key ? p.k_q4 : p.v_q4;
+            for (int i = t; i < N * 16; i += UTHREADS_GFX12) {
+                const int row = i >> 4, c = i & 15;
+                nv4_decode16(pool, s.rows[row], c >> 1, (c & 1) * 8, s.c.dec + row * 256, row);
+            }
+            __syncthreads();
+        }
+    };
     // Q8: codes and scales into the packed slot; FP16: rows into dec (K first half, V second)
     auto stage = [&](bool key) {
+        if constexpr (NV4) return;
         if constexpr (Q8) {
             const int8_t* codes = key ? kq : vq;
             const uint16_t* sc = key ? ksc : vsc;
@@ -1162,9 +1233,13 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
             }
         } else {
             const uint16_t* pool = key ? kh : vh;
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+            uint16_t* base = s.c.dec;
+#else
             uint16_t* base = s.c.dec + (key ? 0 : N * 256);
+#endif
             for (int i = t; i < N * 32; i += UTHREADS_GFX12) {
-                const int row = i / 32, d = (i % 32) * 8;
+                const int row = i >> 5, d = (i & 31) << 3;
                 const long long r = s.rows[row];
                 uint16_t* dst = base + row * 256 + swz(row, d);
                 if (r >= 0) cp16(dst, pool + (size_t) r * 256 + d);
@@ -1370,21 +1445,43 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
     }
 #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
     using wmma_v16f16 = _Float16 __attribute__((ext_vector_type(16)));
+    auto lds_sync = []() {
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        __builtin_amdgcn_s_barrier();
+        asm volatile("" ::: "memory");
+    };
+    auto write_rows = [&](const Rows& f) {
+        if (t < N / 4) {
+            s.mask[t] = f.m;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) s.rows[t * 4 + r] = f.row[r];
+        }
+    };
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr bool kReuseDec = !Q8;
+#else
+    constexpr bool kReuseDec = false;
+#endif
     wmma_v8f32 acc[16];
 #pragma unroll
     for (int n = 0; n < 16; ++n) acc[n] = {0, 0, 0, 0, 0, 0, 0, 0};
     float mx = -INFINITY, smx = 0.0f, sum = 0.0f;
     constexpr float scale = 1.4426950408889634f / 16.0f;
     Rows ahead{};
-    if (end > 0) {
-        publish(fetch(0));
+    const int stages = (end + N - 1) / N, per_part = (stages + up.n - 1) / up.n;
+    const int first = up.n > 1 ? (int) blockIdx.z * per_part * N : 0;
+    const int stop = up.n > 1 ? min(end, first + per_part * N) : end;
+    if (first < stop) {
+        write_rows(fetch(first));
+        lds_sync();
         stage(true);
-        ahead = fetch(N);
+        ahead = fetch(first + N);
     }
-    for (int start = 0; start < end; start += N) {
-        __syncthreads();
-        expand();
-        stage(false);
+    for (int start = first; start < stop; start += N) {
+        lds_sync();
+        if constexpr (NV4) expand_nv4(true);
+        else expand();
+        if constexpr (!kReuseDec) stage(false);
         const bool mine = __any_sync(0xffffffffu, lane < N / 4 && (s.mask[lane] & (0x03030303u << (warp * 2))));
         wmma_v8f32 score[N / 16];
 #pragma unroll
@@ -1394,27 +1491,28 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
                                          -INFINITY, -INFINITY, -INFINITY, -INFINITY};
         }
         if (mine) {
+            const int d_half_off = l_half * 8;
 #pragma unroll 1
             for (int k = 0; k < 16; ++k) {
                 const int d = k * 16;
-                uint4 q0 = make_uint4(0, 0, 0, 0), q1 = make_uint4(0, 0, 0, 0);
+                uint4 qm = make_uint4(0, 0, 0, 0);
                 if (qi < n_q) {
-                    const size_t at = q_row_base + d;
+                    const size_t at = q_row_base + d + d_half_off;
                     if constexpr (BF) {
-                        const uint4 r0 = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(q) + at));
-                        const uint4 r1 = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(q) + at + 8));
-                        q0 = make_uint4(pack_h2(bf_lo(r0.x), bf_hi(r0.x)), pack_h2(bf_lo(r0.y), bf_hi(r0.y)),
-                                        pack_h2(bf_lo(r0.z), bf_hi(r0.z)), pack_h2(bf_lo(r0.w), bf_hi(r0.w)));
-                        q1 = make_uint4(pack_h2(bf_lo(r1.x), bf_hi(r1.x)), pack_h2(bf_lo(r1.y), bf_hi(r1.y)),
-                                        pack_h2(bf_lo(r1.z), bf_hi(r1.z)), pack_h2(bf_lo(r1.w), bf_hi(r1.w)));
+                        const uint4 rm = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(q) + at));
+                        qm = make_uint4(pack_h2(bf_lo(rm.x), bf_hi(rm.x)), pack_h2(bf_lo(rm.y), bf_hi(rm.y)),
+                                        pack_h2(bf_lo(rm.z), bf_hi(rm.z)), pack_h2(bf_lo(rm.w), bf_hi(rm.w)));
                     } else {
                         const float4* src = reinterpret_cast<const float4*>(static_cast<const float*>(q) + at);
-                        const float4 x0 = __ldg(src), y0 = __ldg(src + 1), x1 = __ldg(src + 2), y1 = __ldg(src + 3);
-                        q0 = make_uint4(pack_h2(x0.x, x0.y), pack_h2(x0.z, x0.w), pack_h2(y0.x, y0.y), pack_h2(y0.z, y0.w));
-                        q1 = make_uint4(pack_h2(x1.x, x1.y), pack_h2(x1.z, x1.w), pack_h2(y1.x, y1.y), pack_h2(y1.z, y1.w));
+                        const float4 x0 = __ldg(src), y0 = __ldg(src + 1);
+                        qm = make_uint4(pack_h2(x0.x, x0.y), pack_h2(x0.z, x0.w), pack_h2(y0.x, y0.y), pack_h2(y0.z, y0.w));
                     }
                 }
-                uint4 qpair[2] = {q0, q1};
+                const uint4 qp = make_uint4(__shfl_xor_sync(0xffffffffu, qm.x, 16),
+                                            __shfl_xor_sync(0xffffffffu, qm.y, 16),
+                                            __shfl_xor_sync(0xffffffffu, qm.z, 16),
+                                            __shfl_xor_sync(0xffffffffu, qm.w, 16));
+                uint4 qpair[2] = {l_half ? qp : qm, l_half ? qm : qp};
                 wmma_v16f16 qf16;
                 __builtin_memcpy(&qf16, qpair, 32);
 #pragma unroll
@@ -1437,69 +1535,115 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
                 }
             }
         }
-        __syncthreads();
-        expand();
-        const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
-        if (start + N < end) {
-            publish(ahead);
-            stage(true);
-            ahead = fetch(start + 2 * N);
-        }
-        if (!mine) continue;
-        float m = -INFINITY;
-#pragma unroll
-        for (int n = 0; n < N / 16; ++n)
-#pragma unroll
-            for (int i = 0; i < 8; ++i) m = fmaxf(m, score[n][i]);
-        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 16));
-        const float prev = mx;
-        mx = fmaxf(mx, m);
-        smx = mx == -INFINITY ? 0.0f : mx * scale;
-        const float alpha = ex2(__fmaf_rn(prev, scale, -smx));
-        wmma_v16f16 pf[N / 16];
-        float ts = 0.0f;
-#pragma unroll
-        for (int n = 0; n < N / 16; ++n) {
-            uint16_t ploc[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const float pr = ex2(__fmaf_rn(score[n][i], scale, -smx));
-                ts += pr;
-                ploc[i] = __half_as_ushort(__float2half_rn(pr));
+        lds_sync();
+        if constexpr (kReuseDec) {
+            stage(false);
+            lds_sync();
+            if (start + N < stop) write_rows(ahead);
+        } else {
+            if constexpr (NV4) expand_nv4(false);
+            else expand();
+            if (start + N < stop) {
+                write_rows(ahead);
+                lds_sync();
+                stage(true);
+                ahead = fetch(start + 2 * N);
             }
-            uint32_t pm[4], pp[4];
-            __builtin_memcpy(pm, ploc, 16);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) pp[j] = __shfl_xor_sync(0xffffffffu, pm[j], 16);
-            uint32_t p16_u[8];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t ev = l_half ? pp[j] : pm[j];
-                const uint32_t od = l_half ? pm[j] : pp[j];
-                p16_u[2 * j]     = (ev & 0xFFFFu) | ((od & 0xFFFFu) << 16);
-                p16_u[2 * j + 1] = (ev >> 16)     | (od & 0xFFFF0000u);
-            }
-            __builtin_memcpy(&pf[n], p16_u, 32);
         }
-        sum = __fmaf_rn(sum, alpha, ts);
+        const uint16_t* vs = s.c.dec + ((Q8 || kReuseDec) ? 0 : N * 256);
+        if (mine) {
+            float m = -INFINITY;
 #pragma unroll
-        for (int n = 0; n < 16; ++n) {
+            for (int n = 0; n < N / 16; ++n)
 #pragma unroll
-            for (int i = 0; i < 8; ++i) acc[n][i] *= alpha;
-            const int d = n * 16 + l_col;
+                for (int i = 0; i < 8; ++i) m = fmaxf(m, score[n][i]);
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 16));
+            const float prev = mx;
+            mx = fmaxf(mx, m);
+            smx = mx == -INFINITY ? 0.0f : mx * scale;
+            const float alpha = ex2(__fmaf_rn(prev, scale, -smx));
+            wmma_v16f16 pf[N / 16];
+            float ts = 0.0f;
 #pragma unroll
-            for (int k = 0; k < N / 16; ++k) {
-                uint16_t vh[16];
+            for (int n = 0; n < N / 16; ++n) {
+                uint16_t ploc[8];
 #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    const int r = k * 16 + i;
-                    vh[i] = vs[r * 256 + swz(r, d)];
+                for (int i = 0; i < 8; ++i) {
+                    const float pr = ex2(__fmaf_rn(score[n][i], scale, -smx));
+                    ts += pr;
+                    ploc[i] = __half_as_ushort(__float2half_rn(pr));
                 }
-                wmma_v16f16 vf;
-                __builtin_memcpy(&vf, vh, 32);
-                acc[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf[k], acc[n]);
-                __builtin_amdgcn_sched_barrier(0);
+                uint32_t pm[4], pp[4];
+                __builtin_memcpy(pm, ploc, 16);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) pp[j] = __shfl_xor_sync(0xffffffffu, pm[j], 16);
+                uint32_t p16_u[8];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t ev = l_half ? pp[j] : pm[j];
+                    const uint32_t od = l_half ? pm[j] : pp[j];
+                    p16_u[2 * j]     = (ev & 0xFFFFu) | ((od & 0xFFFFu) << 16);
+                    p16_u[2 * j + 1] = (ev >> 16)     | (od & 0xFFFF0000u);
+                }
+                __builtin_memcpy(&pf[n], p16_u, 32);
             }
+            sum = __fmaf_rn(sum, alpha, ts);
+#pragma unroll
+            for (int n = 0; n < 16; ++n) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[n][i] *= alpha;
+                const int d = n * 16 + l_col;
+#pragma unroll
+                for (int k = 0; k < N / 16; ++k) {
+                    uint16_t vh[16];
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        const int r = k * 16 + i;
+                        vh[i] = vs[r * 256 + swz(r, d)];
+                    }
+                    wmma_v16f16 vf;
+                    __builtin_memcpy(&vf, vh, 32);
+                    acc[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf[k], acc[n]);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
+        }
+        if constexpr (kReuseDec) {
+            if (start + N < stop) {
+                lds_sync();
+                stage(true);
+                ahead = fetch(start + 2 * N);
+            }
+        }
+    }
+    if (up.n > 1) {
+        const size_t cell = (size_t) group * n_kv_heads + head;
+        float* base = up.state + cell * up.n * kPartFloats + (size_t) t * kPartRow;
+        float* mine_p = base + (size_t) blockIdx.z * kPartFloats;
+#pragma unroll
+        for (int n = 0; n < 16; ++n) *reinterpret_cast<wmma_v8f32_u*>(mine_p + n * 8) = acc[n];
+        mine_p[128] = mx;
+        mine_p[129] = sum;
+        __shared__ int last_part;
+        __threadfence();
+        __syncthreads();
+        if (t == 0) last_part = atomicAdd(up.done + cell, 1) == up.n - 1;
+        __syncthreads();
+        if (!last_part) return;
+        __threadfence();
+        float M = -INFINITY;
+        for (int k = 0; k < up.n; ++k) M = fmaxf(M, __ldcg(base + (size_t) k * kPartFloats + 128));
+#pragma unroll
+        for (int n = 0; n < 16; ++n) acc[n] = {0, 0, 0, 0, 0, 0, 0, 0};
+        sum = 0.0f;
+        for (int k = 0; k < up.n; ++k) {
+            const float* o = base + (size_t) k * kPartFloats;
+            const float mk = __ldcg(o + 128);
+            if (mk == -INFINITY) continue;
+            const float w = ex2((mk - M) * scale);
+            sum = __fmaf_rn(w, __ldcg(o + 129), sum);
+#pragma unroll
+            for (int n = 0; n < 16; ++n) acc[n] += w * *reinterpret_cast<const wmma_v8f32_u*>(o + n * 8);
         }
     }
     float pmax = 0.0f;
@@ -1753,7 +1897,7 @@ struct SplitSmem {
 // go through each warp's expired K slice (NInfer's ReuseKeyTile) to stay within it
 static_assert(sizeof(SplitSmem<true>) + 64 <= 50176, "split-D INT8 shared memory past two CTAs an SM");
 
-template <bool Q8, bool GATE, bool BF>
+template <bool Q8, bool GATE, bool BF, bool NV4 = false>
 __global__ void __launch_bounds__(256, 2)
     split_d_kernel(const void* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
                    const int32_t* __restrict__ steps, int cap, const UnionTile* __restrict__ tiles, int n_q,
@@ -1825,6 +1969,7 @@ __global__ void __launch_bounds__(256, 2)
         return cell != kNoCell ? (page * n_kv_heads + head) * page_size + (cell % page_size) : -1;
     };
     auto stage = [&](bool key, int rows) {
+        if constexpr (NV4) return;
         if constexpr (Q8) {
             const int8_t* codes = key ? p.k_q : p.v_q;
             const uint16_t* sc = key ? p.k_scale : p.v_scale;
@@ -1861,7 +2006,18 @@ __global__ void __launch_bounds__(256, 2)
         }
     };
     // decodes one D half of the pair's 16 rows (the swizzle stays inside the half)
-    auto expand = [&](int half) {
+    auto expand = [&](int half, bool key, int rows) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+        if constexpr (NV4) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int k = j * 4 + (lane >> 3), c = lane & 7, row = first_key + k;
+                const int r = __shfl_sync(0xffffffffu, rows, k);
+                nv4_decode16(key ? p.k_q4 : p.v_q4, r, half * 4 + (c >> 1), (c & 1) * 8, s.c.dec + row * 256, row);
+            }
+            return;
+        }
+#endif
         if constexpr (Q8) {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -1908,7 +2064,7 @@ __global__ void __launch_bounds__(256, 2)
 #else
         constexpr bool kSharedKV = false;
 #endif
-        expand(slice);   // each D warp decodes the K half it staged and reads
+        expand(slice, true, rows);   // each D warp decodes the K half it staged and reads
         __syncwarp();   // ... and only then stages V's codes over that half
         if constexpr (!kSharedKV) {
             stage(false, rows);
@@ -1946,7 +2102,7 @@ __global__ void __launch_bounds__(256, 2)
             pair_sync();   // both warps done reading partner logits from s.c.dec before V overwrites it
             stage(false, rows);
         } else {
-            expand(slice ^ 1);
+            expand(slice ^ 1, false, rows);
         }
         pair_sync();   // V decoded/staged (and the K area's logits read before the next K lands)
         const uint16_t* vs = s.c.dec + ((Q8 || kSharedKV) ? 0 : N * 256);
@@ -2096,14 +2252,14 @@ __global__ void __launch_bounds__(256, 2)
 
 // The shared-memory opt-in of a kernel, once a device (it also loads the kernel: lazy loading takes tens of milliseconds
 // at the first call, which qsa_prompt_union_warm moves to the start)
-template <bool Q8, bool GATE, bool BF>
+template <bool Q8, bool GATE, bool BF, bool NV4 = false>
 bool split_d_ready() {
     static std::atomic<bool> attr[64];
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(split_d_kernel<Q8, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        if (cudaFuncSetAttribute(split_d_kernel<Q8, GATE, BF, NV4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int) sizeof(SplitSmem<Q8>)) != cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -2112,16 +2268,42 @@ bool split_d_ready() {
     }
     return true;
 }
-static bool qsa_union_is_gfx12() {
+static bool qsa_union_is_gfx11() {
+#if defined(BASALT_BACKEND_HIP)
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_NV4_UNION");   // 0: the per-query NVFP4 kernel, as upstream
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        cudaDeviceProp prop{};
+        return !(e != nullptr && std::atoi(e) == 0) && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 11;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+static int qsa_union_arch() {
     static int cached = -1;
-    if (cached >= 0) return cached != 0;
+    if (cached >= 0) return cached;
     int dev = 0;
     (void) cudaGetDevice(&dev);
     cudaDeviceProp prop{};
-    cached = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && (prop.major == 11 || prop.major == 12)) ? 1 : 0;
-    return cached != 0;
+    cached = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && (prop.major == 11 || prop.major == 12)) ? prop.major : 0;
+    return cached;
 }
-template <bool Q8, bool GATE, bool BF>
+static bool qsa_union_is_gfx12() { return qsa_union_arch() != 0; }
+template <bool Q8, bool NV4 = false>
+static int union_smem_gfx12_bytes() {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    if constexpr (!Q8 || NV4) {   // LOCAL PATCH: NVFP4 rows are decoded straight into dec, the code slot behind it stays unused
+        if (qsa_union_arch() == 11) {
+            return (int) (offsetof(UnionSmemGfx12<Q8>, c) + UnionSmemGfx12<Q8>::N * 256 * sizeof(uint16_t));
+        }
+    }
+#endif
+    return (int) sizeof(UnionSmemGfx12<Q8>);
+}
+template <bool Q8, bool GATE, bool BF, bool NV4 = false>
 bool union_attn_ready() {
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
     int dev = 0;
@@ -2129,8 +2311,8 @@ bool union_attn_ready() {
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
         if (qsa_union_is_gfx12()) {
-            if (cudaFuncSetAttribute(union_attn_gfx12_kernel<Q8, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     (int) sizeof(UnionSmemGfx12<Q8>)) != cudaSuccess) {
+            if (cudaFuncSetAttribute(union_attn_gfx12_kernel<Q8, GATE, BF, NV4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     union_smem_gfx12_bytes<Q8, NV4>()) != cudaSuccess) {
                 cudaGetLastError();
                 return false;
             }
@@ -2146,26 +2328,27 @@ bool union_attn_ready() {
     return true;
 }
 
-template <bool Q8, bool GATE, bool BF>
+template <bool Q8, bool GATE, bool BF, bool NV4 = false>
 bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                     const UnionTile* tiles, int64_t n_q, const QsaShapes& s, float* attn, const void* qf,
                     uint16_t* o16, RowQ rq, cudaStream_t st) {
-    if (!split_d_ready<Q8, GATE, BF>()) return false;
+    core::pp::mark("qa_attn", st);
+    if (!split_d_ready<Q8, GATE, BF, NV4>()) return false;
     const int bytes = (int) sizeof(SplitSmem<Q8>);
     // one KV head's pages stay resident across neighboring query CTAs (z is the head)
-    split_d_kernel<Q8, GATE, BF><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
+    split_d_kernel<Q8, GATE, BF, NV4><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
         q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;
 }
 
-template <bool Q8, bool GATE, bool BF>
+template <bool Q8, bool GATE, bool BF, bool NV4 = false>
 bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tiles, int groups, int64_t n_q,
-                 const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, cudaStream_t st) {
-    if (!union_attn_ready<Q8, GATE, BF>()) return false;
+                 const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, UnionParts up, cudaStream_t st) {
+    if (!union_attn_ready<Q8, GATE, BF, NV4>()) return false;
     if (qsa_union_is_gfx12()) {
-        const int bytes = (int) sizeof(UnionSmemGfx12<Q8>);
-        union_attn_gfx12_kernel<Q8, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), UTHREADS_GFX12, bytes, st>>>(
-            q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
+        const int bytes = union_smem_gfx12_bytes<Q8, NV4>();
+        union_attn_gfx12_kernel<Q8, GATE, BF, NV4><<<dim3((unsigned) groups, (unsigned) s.n_head_kv, (unsigned) up.n), UTHREADS_GFX12, bytes, st>>>(
+            q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq, up);
     } else {
         const int bytes = (int) sizeof(UnionSmem<Q8>);
         union_attn_kernel<Q8, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
@@ -2178,15 +2361,18 @@ template <bool BF>
 bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, const void* q_full, uint16_t* out16,
                            int64_t n_q, void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes,
-                           float* q_scales) {
+                           float* q_scales, void* parts = nullptr, uint64_t parts_bytes = 0) {
     if (n_q <= 0) return true;
     if (s.head_dim != 256 || s.n_head != (int64_t) UHEADS * s.n_head_kv || s.idx_block != 4 || cap <= 0 || !ids ||
         !steps || !pools.page_table || cap > 4 * 513 || scratch == nullptr ||
         scratch_bytes < qsa_prompt_union_scratch_bytes(n_q) || (q_codes && (!q_full || !q_scales || s.n_head_kv > 8)))
         return false;
-    if (pools.k_q80 || pools.k_q4 || pools.v_q4 || pools.v_q51) return false;
+    // LOCAL PATCH: NVFP4 K/V on gfx11, ungated, q rotated by the caller (which turns the output back and gates it)
+    const bool nv4 = pools.kv_fp4 && pools.k_q4 && pools.v_q4 && !BF && !q_full && attn != nullptr && qsa_union_is_gfx11();
+    if (!nv4 && (pools.k_q80 || pools.k_q4 || pools.v_q4 || pools.v_q51)) return false;
     const bool q8 = pools.k_q != nullptr;
-    if (q8 ? (!pools.v_q || !pools.k_scale || !pools.v_scale) : (!pools.k_pool || !pools.v_pool)) return false;
+    if (nv4) {
+    } else if (q8 ? (!pools.v_q || !pools.k_scale || !pools.v_scale) : (!pools.k_pool || !pools.v_pool)) return false;
     cudaStream_t st = (cudaStream_t) stream;
     UnionTile* tiles = reinterpret_cast<UnionTile*>(((uintptr_t) scratch + 255) & ~(uintptr_t) 255);
     const int groups = (int) ((n_q + UQ - 1) / UQ);
@@ -2199,17 +2385,46 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
         const int v = e ? std::atoi(e) : ULIMIT;
         return v < 1 ? 1 : v > ULIMIT ? ULIMIT : v;
     }();
-    union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles);
+    core::pp::mark("qa_memset", st);
+    UnionParts up{nullptr, nullptr, 1};
+    if (qsa_union_arch() == 11) {
+        // BASALT_KRATER_QPART: the CTAs a launch may be split into (0: off), at most 16 a (tile, head)
+        static const int target = [] {
+            const char* e = std::getenv("BASALT_KRATER_QPART");
+            return e ? std::atoi(e) : 192;
+        }();
+        const uint64_t cells = (uint64_t) groups * (uint64_t) s.n_head_kv;
+        if (parts == nullptr) {   // the scratch behind the tiles and RowQ's arrays
+            const uint64_t used = qsa_prompt_union_scratch_bytes(n_q);
+            parts = (char*) scratch + used;
+            parts_bytes = scratch_bytes - used;
+        }
+        float* state = reinterpret_cast<float*>(((uintptr_t) parts + 255) & ~(uintptr_t) 255);
+        const uint64_t room = parts_bytes > 512 + cells * sizeof(int) ? parts_bytes - 512 - cells * sizeof(int) : 0;
+        const uint64_t n = std::min<uint64_t>({(uint64_t) std::max(target, 0) / cells, 16,
+                                               room / (cells * kPartFloats * sizeof(float))});
+        if (n > 1) up = UnionParts{state, reinterpret_cast<int*>(state + cells * n * kPartFloats), (int) n};
+    }
+    union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles, up.done, (int) s.n_head_kv);
+    core::pp::mark("qa_union", st);
     const bool gate = q_full != nullptr;
     bool ok;
     // the tiles within the cap walk their union; the wider ones take split-D, per query
-    if (q8) ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+#if defined(BASALT_BACKEND_HIP)
+    if (nv4) {
+        if constexpr (!BF)
+            ok = launch_attn<true, false, BF, true>(q, pools, tiles, groups, n_q, s, attn, nullptr, nullptr, rq, up, st) &&
+                 launch_split_d<true, false, BF, true>(q, pools, ids, steps, cap, tiles, n_q, s, attn, nullptr, nullptr, rq, st);
+        else ok = false;
+    } else
+#endif
+    if (q8) ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, up, st) &&
                             launch_split_d<true, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
-                      : launch_attn<true, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                      : launch_attn<true, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, up, st) &&
                             launch_split_d<true, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
-    else ok = gate ? launch_attn<false, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+    else ok = gate ? launch_attn<false, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, up, st) &&
                          launch_split_d<false, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
-                   : launch_attn<false, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                   : launch_attn<false, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, up, st) &&
                          launch_split_d<false, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -2237,15 +2452,16 @@ uint64_t qsa_prompt_union_scratch_bytes(int64_t n_q) {
 bool qsa_prompt_attn_union(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, const float* q_full, uint16_t* out16,
                            int64_t n_q, void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes,
-                           float* q_scales) {
+                           float* q_scales, void* parts, uint64_t parts_bytes) {
     return union_impl<false>(q, pools, ids, steps, cap, s, attn, q_full, out16, n_q, scratch, scratch_bytes, stream,
-                             q_codes, q_scales);
+                             q_codes, q_scales, parts, parts_bytes);
 }
 bool qsa_prompt_attn_union_bf16(const uint16_t* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                 int64_t cap, const QsaShapes& s, const uint16_t* q_full, uint16_t* out16, int64_t n_q,
-                                void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes, float* q_scales) {
+                                void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes, float* q_scales,
+                                void* parts, uint64_t parts_bytes) {
     return union_impl<true>(q, pools, ids, steps, cap, s, nullptr, q_full, out16, n_q, scratch, scratch_bytes, stream,
-                            q_codes, q_scales);
+                            q_codes, q_scales, parts, parts_bytes);
 }
 
 }  // namespace basalt::kernels

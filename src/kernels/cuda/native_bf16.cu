@@ -1,3 +1,4 @@
+#include "basalt/core/code_unit.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -567,3 +568,5 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
 }
 
 }  // namespace basalt::kernels
+
+BASALT_CODE_UNIT(native_bf16)

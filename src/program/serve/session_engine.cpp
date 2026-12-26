@@ -1,4 +1,5 @@
 // src/program/serve/session_engine.cpp - the shared server over a model's ModelSession: one token per window.
+#include "basalt/core/card_alive.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "session_engine.hpp"
 
@@ -24,6 +25,7 @@
 #include "basalt/vision/video.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <iterator>
@@ -62,8 +64,8 @@ public:
         // one policy for the solo windows and one for the batch windows, whose rounds cost differently; --reproducible
         // prices the windows by the prior shape alone, so the picks follow the drafts' outcomes
         const double off_card = session().off_card_expert_share();
-        policy.emplace(session().max_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
-        bpolicy.emplace(session().max_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
+        policy.emplace(session().max_copy_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
+        bpolicy.emplace(session().max_copy_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
         if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         if (o.batch > 0) {
             bs.resize((size_t) o.batch);
@@ -1357,8 +1359,13 @@ public:
     int draft_window() {
         if (n_draft_ > 0 && conf_[0] > 1.5f)
             return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
-        const int T = rt_.policy->window(conf_.data(), n_draft_);
+        const int T = drawn_drafts() ? rt_.policy->window_drawn(conf_.data(), n_draft_, max_window() - 1) : rt_.policy->window(conf_.data(), n_draft_);
         return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
+    }
+    // the drafts are draws, verified against their probabilities (speculative sampling): what goes into the window must not
+    // depend on a draw it leaves unverified, or the reply no longer follows the target's distribution
+    bool drawn_drafts() const {
+        return n_draft_ > 0 && !(conf_[0] > 1.5f) && rt_.session().draws_drafts() && req_sp.draw_drafts && !req_sp.greedy && req_sp.temperature > 0.0f;
     }
     // the context's end, or a position the session changes state at (window_limit)
     int64_t most_rows() const {
@@ -1369,12 +1376,32 @@ public:
     // a lookup proposal takes the window when its first token is the drafter's (or the drafter has none) and the policy
     // expects more tokens per ms from it
     void lookup_window(int& T, bool& from_sfx, int& sfx_match) {
+        copied_own_ = 0;
         if (!rt_.sfx || first_window || ppl != nullptr) return;
         const int most = (int) std::min<int64_t>(max_window(), most_rows());
         if (most < 2) return;
         const int k = rt_.sfx->propose(most - 1, sbuf_.data());
         sfx_match = rt_.sfx->last_match();
         const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
+        if (drawn_drafts()) {
+            // First without a look at the draws (draft 0's chance is known before it is drawn): a long match the drafter is unsure
+            // against takes the window, every row a plain copy.  Else a match that starts with the drafter's own first draw may
+            // follow it: that row is verified as the draw it is, and only draft 1's chance (known once draft 0 is) decides.
+            if (k <= 0) return;
+            const bool sure = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && conf_[0] < 0.85f;
+            if (!sure && sbuf_[0] != drafts_[0]) return;
+            std::array<float, 64> c;
+            const int n = std::min<int>(std::max(n_draft_, max_window() - 1), (int) c.size());   // not the chain's own length: later draws set it
+            c.fill(sure || n_draft_ < 2 ? conf_[0] : conf_[1]);
+            c[0] = conf_[0];
+            const basalt::spec::DraftPolicy::Pick pk = rt_.policy->choose_window(c.data(), n, k, sfx_match);
+            if (pk.lookup) {
+                copied_own_ = !sure && T > 1 ? 1 : 0;   // (T == 1: draft 0 goes unverified whichever it is, so here too)
+                T = std::min(pk.t, most);
+                from_sfx = true;
+            }
+            return;
+        }
         const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
         if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
         const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
@@ -1387,6 +1414,7 @@ public:
     void fill_drafts(int T, bool from_sfx) {
         for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
         own_drafts_ = !from_sfx;
+        if (!from_sfx) copied_own_ = 0;
         grammar_mutated_ = false;
     }
     bool window_held() const { return false; }
@@ -1402,11 +1430,13 @@ public:
     }
     // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
     bool can_grammar_draft() const { return rt_.session().copy_drafts(); }
+    // how many of the window's first n_in drafts are the drafter's draws (verified against their probabilities)
+    int own_draws(int n_in) const { return !drawn_drafts() ? 0 : own_drafts_ ? n_in : std::min(copied_own_, n_in); }
     void note_grammar_draft(bool pruned, bool added) {
         if (added) own_drafts_ = false;
         if (pruned || added) grammar_mutated_ = true;
     }
-    bool can_continue_after_redraw(bool greedy) const { return tree_acc_ < 0 && (!own_drafts_ || greedy); }
+    bool can_continue_after_redraw(bool greedy) const { return tree_acc_ < 0 && ((!own_drafts_ && copied_own_ == 0) || greedy); }
     // the window's positions backed from the KV pool; a pool that stays short ends the reply on kv_stop
     int before_window(int T, int64_t at) {
         const int b = rt_.active_slot();
@@ -1439,6 +1469,7 @@ public:
         const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) &&
                                !script_guard.on && ppl == nullptr;
         d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
+        d.drawn_rows = !own_drafts_ && e0 == 0 && ppl == nullptr && T > 1 ? copied_own_ : 0;
         if (tail_only) d.next_token = &outv[(size_t) e0];
         else (T > 1 ? d.row_tokens : d.next_token) = outv.data();
         d.sampling = &req_sp;
@@ -1448,6 +1479,7 @@ public:
         tree_acc_ = -1;
         if (T > 1 && !tail_only && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
         const basalt::model::Result r = rt_.session().decode_window(d);
+        basalt::core::card_alive();
         if (r.ok() && tree_acc_ >= 0)
             for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
         refused_ = r.status == basalt::model::Status::Refused;
@@ -1509,7 +1541,7 @@ public:
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= basalt::spec::SuffixDrafter::LONG_ORDER &&
+            if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= std::min((int) basalt::spec::SuffixDrafter::LONG_ORDER, max_window() - 1) &&
                 rt_.policy->lookup_rate(pre_match) >= 0.90) {
                 after_launch();
                 return true;
@@ -1536,7 +1568,7 @@ public:
         }
         // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
         // extend the window up to max_window() - 1 using the suffix index.
-        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
+        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1 && !drawn_drafts()) {
             double joint = 1.0;
             for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
             if (joint >= 0.60) {
@@ -1592,6 +1624,9 @@ public:
 
 private:
     Flow prepare_image() override;
+    void media_moved() override {
+        for (size_t i = 0; i < blocks_.size(); ++i) blocks_[i].at = runtime_.req_imgs[i].start;
+    }
     Flow admit_room() override;
     Flow decode() override {
         using Host = basalt::core::DecodeHostTiming;
@@ -1611,7 +1646,7 @@ private:
         if (rt_.session().trim_kv(n + 4096) > 0) rt_.kv_ceiling_note();
         // a pooled session's cells past this request's prompt and first window go back to the pool, and the experts
         // take the room they leave
-        rt_.session().kv_trim(std::min<int64_t>(n + max_window(), runtime_.o.max_context));
+        rt_.session().kv_trim(std::min<int64_t>(n + rt_.session().max_copy_window(), runtime_.o.max_context));
         rt_.session().kv_room_take();
         return true;
     }
@@ -1712,6 +1747,7 @@ private:
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
     bool own_drafts_ = false;
+    int copied_own_ = 0;   // a lookup window's first tokens that are also the drafter's draws
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;
@@ -1782,7 +1818,7 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basa
 bool SessionRuntime::swap_in(int b) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
-    const int64_t want = std::min<int64_t>(sl.p + s.max_window(), o.max_context);
+    const int64_t want = std::min<int64_t>(sl.p + s.max_copy_window(), o.max_context);
     // idle conversations leave VRAM for it first (pool_back), as for any running slot
     if (pool_back(b, want, true).status == basalt::model::Status::Refused) return false;
     basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
@@ -1859,7 +1895,7 @@ bool SessionRuntime::next_batch_window() {
             pool_ready_[(size_t) b] = 0;
             continue;
         }
-        const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
+        const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_copy_window(), o.max_context);
         basalt::model::Result r = pool_back(b, want, true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
         for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
@@ -1976,7 +2012,8 @@ Flow SessionRequest::prepare_image() {
         }
         int64_t run = 0;
         while (i + run < n && run < hdr[1] && ids[(size_t) (i + run)] == ids[(size_t) i]) ++run;
-        if (hdr[1] != run || (i + run < n && ids[(size_t) (i + run)] == ids[(size_t) i])) { bad = "the prompt and its images do not match"; break; }
+        // Another pad behind the run belongs to the next picture (Mistral 5 puts nothing between two); without one the next read fails.
+        if (hdr[1] != run) { bad = "the prompt and its images do not match"; break; }
         b.at = i;
         if (!manifest) {
             if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
@@ -2136,7 +2173,7 @@ Flow SessionRequest::read_to(int64_t to) {
             if (!runtime_.halted()) at = end;
         } else if (image) {
             const Block& b = blocks_[next_block_++];
-            r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid);
+            r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid, basalt::model::PrefillCallbacks{});
             at += b.n_rows;
         } else {
             const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
@@ -2379,6 +2416,7 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
         d.pos = at;
         d.next_token = &pick;
         basalt::model::Result r = s->decode_window(d);
+        basalt::core::card_alive();
         if (r.ok()) r = s->decode_kept(&s, &keep, 1);
         if (!r.ok()) {
             basalt::log::error("basalt serve", "%s", r.message.c_str());

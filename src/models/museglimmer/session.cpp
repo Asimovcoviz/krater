@@ -133,8 +133,6 @@ Session::~Session() {
     split_graphs_.clear();
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
-    for (cudaEvent_t e : stage_ev_)
-        if (e) cudaEventDestroy(e);
     if (stream_) cudaStreamDestroy(stream_);
 }
 
@@ -184,11 +182,6 @@ bool Session::init(std::string& err) {
     m_.set_least(pooled_[0].least_backing());
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
     lay_own(pick_, lp_, ds_.get(), g_, [&](size_t bytes) { return alloc(bytes, ok); });
-    if (ds_ && ok &&
-        (cudaStreamCreateWithFlags(&ds_->tree_stream, cudaStreamNonBlocking) != cudaSuccess ||
-         cudaEventCreateWithFlags(&ds_->tree_go, cudaEventDisableTiming) != cudaSuccess ||
-         cudaEventCreateWithFlags(&ds_->tree_done, cudaEventDisableTiming) != cudaSuccess))
-        ok = false;
     if (ds_ && ok) {
         float sc[2 * kTreeNodes];
         std::fill(sc, sc + 2 * kTreeNodes, 1.0f / kTreeTemp);
@@ -215,8 +208,6 @@ bool Session::init(std::string& err) {
     else if (ok) pinned_.push_back(io_h_);
     if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
     else if (ok && ds_) pinned_.push_back(tree_h_);
-    for (cudaEvent_t& e : stage_ev_)
-        if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the session";

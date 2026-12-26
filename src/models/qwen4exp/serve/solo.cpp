@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 // src/models/qwen4exp/serve/solo.cpp - a start without slots (a KV format whose attention cannot run batch windows): the
 // one conversation's windows run on the verifier's solo path, its kept rows commit at once, and the draft layer drafts from
@@ -110,10 +111,12 @@ void Engine::solo_leave(std::string& e) {
 }
 
 Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
+    basalt::core::decode_events().host(7);
     constexpr int MR = basalt::kernels::kVerifySegMaxT;
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
+    if (!vis_window(b, r.pos + r.n_tokens, e)) return {Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
     if (df_on && r.sampling == nullptr) dflash2.note_prompt(r.tokens, r.n_tokens);   // folded prompt read: rare words for the draft list
@@ -136,15 +139,16 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     sp.q_n = 0;
     const int drawn_n = solo_drawn_n_;
     solo_drawn_n_ = 0;   // single-use: never pair an older proposal with a later window
-    const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
-    if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f && r.drawn_drafts &&
+    const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.6);
+    const int own_rows = r.drawn_drafts ? r.n_tokens - 1 : std::min(r.drawn_rows, r.n_tokens - 1);   // the drafts drawn by the drafter
+    if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f && own_rows > 0 &&
         r.n_tokens > 1 && solo_drawn_pos_ == r.pos && solo_drawn_anchor_ == r.tokens[0] &&
-        r.n_tokens - 1 <= drawn_n) {
+        own_rows <= drawn_n) {
         bool match = true;
-        for (int j = 0; j < r.n_tokens - 1; ++j)
+        for (int j = 0; j < own_rows; ++j)
             if (r.tokens[j + 1] != solo_draft_[j]) { match = false; break; }
         if (match) {
-            sp.n_drawn = r.n_tokens - 1;
+            sp.n_drawn = own_rows;
             sp.drafts = dflash2.last_ids_dev();
             sp.q_ids = dflash2.last_q_ids_dev();
             sp.q_p = dflash2.last_q_p_dev();
@@ -195,6 +199,7 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
                                 : dmtp.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_);
             if (!solo_early_ && solo_early_err_.empty())
                 solo_early_err_ = df_on ? "dflash2: the early commit failed" : "dmtp: the early commit failed";
+            basalt::core::KraterTime::stamp(basalt::core::KraterTime::kCommit, ver.stream());   // the context rows are written
         });
     }
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
@@ -211,6 +216,33 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (r.row_tokens != nullptr) std::copy(solo_out, solo_out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = solo_out[r.n_tokens - 1];
     if (r.logits != nullptr && !ver.copy_logits(r.n_tokens - 1, r.logits)) return {Status::Error, "qwen4exp: the logits read failed"};
+    // KRATER, to measure (BASALT_KRATER_HEAD_INPUT=FILE): the head's input rows, for replaying the head's screen
+    if (static FILE* const kx = [] { const char* v = std::getenv("BASALT_KRATER_HEAD_INPUT"); return v != nullptr ? std::fopen(v, "wb") : nullptr; }();
+        kx != nullptr) {
+        std::vector<float> x((size_t) r.n_tokens * (size_t) g.n_embd);
+        const int32_t t = r.n_tokens;
+        if (!ver.copy_head_input(t, x.data())) return {Status::Error, "BASALT_KRATER_HEAD_INPUT: the rows could not be read"};
+        std::fwrite(&t, 4, 1, kx);
+        std::fwrite(x.data(), 4, x.size(), kx);
+    }
+    // KRATER, to measure (BASALT_KRATER_PQ=FILE): a full window of drawn drafts with both sides' probabilities, for replaying
+    // other acceptance rules offline: pos, q_n, drafts, chances, q_ids, q_p, then the rows' 20 likeliest
+    if (static FILE* const pq = [] { const char* v = std::getenv("BASALT_KRATER_PQ"); return v != nullptr ? std::fopen(v, "wb") : nullptr; }();
+        pq != nullptr && sp.n_drawn == 7 && r.n_tokens == 8) {
+        const size_t nq = (size_t) 7 * (size_t) sp.q_n;
+        std::vector<int32_t> h{(int32_t) r.pos, (int32_t) sp.q_n}, qi(nq);
+        std::vector<float> qp(nq), lp((size_t) 8 * basalt::kernels::kLogprobStride);
+        h.insert(h.end(), solo_draft_, solo_draft_ + 7);
+        if (basalt::core::device_copy(qi.data(), sp.q_ids, nq * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            basalt::core::device_copy(qp.data(), sp.q_p, nq * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            !ver.row_logprobs(0, 8, solo_out, 20, lp.data(), false))
+            return {Status::Error, "BASALT_KRATER_PQ: the probabilities could not be read"};
+        std::fwrite(h.data(), 4, h.size(), pq);
+        std::fwrite(solo_conf_, 4, 7, pq);
+        std::fwrite(qi.data(), 4, nq, pq);
+        std::fwrite(qp.data(), 4, nq, pq);
+        for (int t = 0; t < 8; ++t) std::fwrite(&lp[(size_t) t * basalt::kernels::kLogprobStride + 2], 4, 40, pq);
+    }
     return {};
 }
 
@@ -219,6 +251,19 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
 Result Engine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
+    // DIAG (dlog): one line a window: rows, kept, own, round ms, threshold, the drafts' chances
+    if (static const bool dl = basalt::core::exp_flag("dlog", 0) != 0; dl) {
+        static std::FILE* f = std::fopen("krater-dlog.txt", "a");
+        static auto last = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (f != nullptr) {
+            std::fprintf(f, "%d %d %d %.3f %.3f", solo_T_, keep, (int) solo_own_, std::chrono::duration<double, std::milli>(now - last).count(), (double) solo_cum_.th());
+            for (int i = 0; i < 7; ++i) std::fprintf(f, " %.4f", (double) solo_conf_[i]);
+            std::fputc('\n', f);
+            std::fflush(f);
+        }
+        last = now;
+    }
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
     if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
     if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
@@ -300,7 +345,7 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
     const cudaStream_t s = ver.stream();
     solo_drawn_n_ = 0;
-    const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+    const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.6);
     basalt::kernels::CandidateDraw draw{};
     const basalt::kernels::CandidateDraw* draw_ptr = nullptr;
     if (draw_scale > 0.0f && solo_sp_.draw_drafts && !solo_sp_.greedy && solo_sp_.temperature > 0.0f) {
@@ -309,14 +354,25 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         draw.pos0 = pos;
         draw_ptr = &draw;
     }
+    auto& dev = basalt::core::decode_events();   // LOCAL PATCH: --exp host_ev=1
+    dev.host(0);
+    dev.record(basalt::core::DecodeEvents::kDraftPre, s);
+    basalt::core::KraterTime::stamp(basalt::core::KraterTime::kDraft, s);
     if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr))
         return {Status::Error, e};
+    basalt::core::KraterTime::stamp(basalt::core::KraterTime::kDraftEnd, s);
+    dev.record(basalt::core::DecodeEvents::kDraftPost, s);
+    dev.host(1);
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(Host::kDraftLaunch);
     const bool flushed = ver.commit_flush(ce);
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
+    dev.host(2);
+    basalt::core::KraterTime::host(1);
     solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
+    basalt::core::KraterTime::host(2);
+    dev.host(3);
     Host::mark(Host::kDraftWait);
     if (draw_ptr != nullptr) {
         solo_drawn_pos_ = pos;

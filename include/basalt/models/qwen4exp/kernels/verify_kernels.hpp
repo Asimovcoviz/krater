@@ -145,6 +145,8 @@ struct WordCopyList {
 void word_copy_list(const WordCopyList& l, void* stream);
 /// the GPU's %globaltimer (ns) into buf[i] (a one-thread kernel: the verify window's stage profiler).
 void gpu_stamp(unsigned long long* buf, int i, void* stream);
+/// Krater: the same after the card spun for `ticks` of its 100 MHz clock (work queued behind it is then all there).
+void gpu_stamp_spin(unsigned long long* buf, int i, unsigned ticks, void* stream);
 
 // ---- a layer whose routed experts are all in VRAM needs nothing from the host
 /// One group's plan, built on the device when every routed expert of its n*k entries is resident: the host pool's

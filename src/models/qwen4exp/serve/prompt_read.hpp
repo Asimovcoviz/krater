@@ -28,6 +28,7 @@ private:
     bool refill_wait(PfPart& p, std::string& e);
     bool refill_one(PfPart& p, std::string& e);
     void free_own(PfPart& p);
+    bool lend_small(PfPart& p, int64_t want, std::string& e);
     bool refill(std::string& e);
     bool read_part(int64_t a0, int64_t b0, std::string& e);
     bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0);

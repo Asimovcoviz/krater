@@ -11,8 +11,11 @@
 #include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace basalt::core {
 
@@ -61,6 +64,32 @@ inline size_t integrated_free_bytes(size_t runtime_free, size_t total, uint64_t 
     return (size_t) std::min<uint64_t>(total, host_available);
 }
 
+/// LOCAL PATCH: what other programs hold of the current card, from the OS (platform::other_vram_usage); 0 when unknown.
+/// hipMemGetInfo counts this process alone. BASALT_OTHER_VRAM=0 leaves it out, as upstream does.
+inline uint64_t other_programs_vram() {
+#if defined(BASALT_BACKEND_HIP)
+    static const bool on = [] { const char* v = std::getenv("BASALT_OTHER_VRAM"); return !v || *v != '0'; }();
+    int d = 0;
+    if (!on || cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 8) return 0;
+    struct Id { bool ok; char luid[8]; };
+    static const auto ids = [] {
+        std::array<Id, 8> a{};
+        int n = 0;   // only cards that exist: a refused ordinal would stay as the last error for the next caller
+        if (cudaGetDeviceCount(&n) != cudaSuccess) n = 0;
+        for (int i = 0; i < std::min(n, 8); ++i) {
+            hipDeviceProp_t p;
+            a[(size_t) i].ok = hipGetDeviceProperties(&p, i) == hipSuccess && p.luidDeviceNodeMask != 0;
+            if (a[(size_t) i].ok) std::memcpy(a[(size_t) i].luid, p.luid, 8);
+        }
+        return a;
+    }();
+    uint64_t bytes = 0;
+    return ids[(size_t) d].ok && basalt::platform::other_vram_usage(bytes, ids[(size_t) d].luid) ? bytes : 0;
+#else
+    return 0;
+#endif
+}
+
 /// cudaMemGetInfo, with an integrated GPU's free memory as the host's available memory (integrated_free_bytes).
 ///
 /// A discrete card whose driver pages device memory out to system memory reports a per-process runtime budget rather
@@ -78,6 +107,8 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
             size_t nvml_free = 0, nvml_total = 0;
             if (nvml_device_memory(nvml_free, nvml_total)) {
                 *free_bytes = std::min(nvml_free, *total_bytes);
+            } else {
+                *free_bytes -= (size_t) std::min<uint64_t>(*free_bytes, other_programs_vram());
             }
         }
         return e;

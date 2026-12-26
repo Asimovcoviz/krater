@@ -1,10 +1,12 @@
 // src/kernels/cuda/mx_screen.cu - see include/basalt/kernels/mx_screen.hpp.
+#include "basalt/core/code_unit.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/head_proxy.cuh"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 #include "mx_mma.cuh"
+#include "philox.cuh"
 
 #include <cuda_runtime.h>
 
@@ -94,6 +96,70 @@ __global__ void __launch_bounds__(32) mx_screen_pick_kernel(int n_tiles, const f
     __syncwarp();
     if (lane == 0 && out_prob) *out_prob = in->prob;
     if (lane == 0 && out_logprob) *out_logprob = logf(in->prob);
+}
+
+static_assert(kScreenCands == kCap && kScreenDrawK <= 32);
+
+// One warp: the listed rows' tokens, each kept once (its first row), ranked by exact logit (the earlier row on a tie).
+__global__ void __launch_bounds__(32) mx_screen_draw_kernel(const Picked* __restrict__ in, const int32_t* __restrict__ map,
+                                                            const ScreenDraw* __restrict__ how, int step,
+                                                            int32_t* __restrict__ out_id, int32_t* __restrict__ q_ids,
+                                                            float* __restrict__ q_p, ScreenCands* __restrict__ cands) {
+    __shared__ int id[kCap];
+    __shared__ float z[kCap];
+    __shared__ int top_id[32];
+    __shared__ float top_z[32], e[32];
+    const float ninf = __int_as_float(0xff800000);
+    const int lane = threadIdx.x, n = in->count;
+    for (int c = lane; c < kCap; c += 32) {
+        const int row = c < n ? in->list[c] : -1;
+        id[c] = row < 0 ? -1 : map ? map[row] : row;
+        const float v = in->ex[c];
+        z[c] = id[c] >= 0 && v > ninf ? v : ninf;
+    }
+    top_id[lane] = -1, top_z[lane] = ninf;
+    __syncthreads();
+    for (int c = lane; c < kCap; c += 32) {
+        bool first = z[c] > ninf;
+        for (int i = 0; i < c && first; ++i) first = !(id[i] == id[c] && z[i] > ninf);
+        e[lane] = 0.0f;
+        if (cands) cands->id[c] = first ? id[c] : -1, cands->z[c] = first ? z[c] : ninf;
+        if (!first) continue;
+        int rank = 0;   // over every row: a token listed twice has the same logit in both, so its second row ranks behind
+        for (int i = 0; i < kCap; ++i) {
+            if (!(z[i] > z[c] || (z[i] == z[c] && i < c))) continue;
+            bool again = false;
+            for (int k = 0; k < i && !again; ++k) again = id[k] == id[i] && z[k] > ninf;
+            rank += again ? 0 : 1;
+        }
+        if (rank < 32) top_id[rank] = id[c], top_z[rank] = z[c];
+    }
+    __syncthreads();
+    const float t = how->temperature;
+    const int k = how->k < 1 ? 1 : how->k < kScreenDrawK ? how->k : kScreenDrawK;
+    if (lane < kScreenDrawK) {
+        const bool in_q = lane < k && top_id[lane] >= 0;
+        e[lane] = !in_q ? 0.0f : t > 0.0f ? expf((top_z[lane] - top_z[0]) / t) : lane == 0 ? 1.0f : 0.0f;
+    }
+    __syncthreads();
+    float sum = 0.0f;
+    for (int j = 0; j < kScreenDrawK; ++j) sum += e[j];
+    if (lane < kScreenDrawK) {
+        q_ids[lane] = e[lane] > 0.0f ? top_id[lane] : -1;
+        q_p[lane] = sum > 0.0f ? e[lane] / sum : 0.0f;
+    }
+    if (lane == 0 && sum > 0.0f) {
+        const float u = philox_uniform(how->seed, how->pos0 + (uint64_t) step, kPhiloxDraft) * sum;
+        float cum = 0.0f;
+        int pick = 0;
+        for (int j = 0; j < kScreenDrawK; ++j) {
+            if (!(e[j] > 0.0f)) continue;
+            pick = j;   // the last with mass when rounding leaves u past the sum
+            cum += e[j];
+            if (u < cum) break;
+        }
+        *out_id = top_id[pick];
+    }
 }
 
 void check_width(int n_in, const char* what) {
@@ -186,4 +252,13 @@ void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8
     check("mx_screen_top1");
 }
 
+void mx_screen_draw(const void* scratch, int64_t n_rows, const int32_t* map, const ScreenDraw* how, int step, int32_t* out_id,
+                    int32_t* q_ids, float* q_p, ScreenCands* cands, void* stream) {
+    const Picked* pk = (const Picked*) ((const char*) scratch + picked_at(n_rows));
+    mx_screen_draw_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(pk, map, how, step, out_id, q_ids, q_p, cands);
+    check("mx_screen_draw");
+}
+
 }  // namespace basalt::kernels
+
+BASALT_CODE_UNIT(mx_screen)

@@ -19,6 +19,7 @@
 
 #include "basalt/ggml/ggml.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <algorithm>
@@ -388,6 +389,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.d_act = f.gu_act;
         u.d_row = f.up_row;
         u.down_off = f.up_off;
+        u.down_by_cols = false;   // the up rows lie by rows
         u.n_ff = u.n_ffk = f.n_embd;
         u.n_embd = f.n_ff;
         u.tail = 0;
@@ -400,6 +402,20 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
                 const float a = v > 0.f ? v : 0.f;
                 ff[t][r] = a * a;
             }
+        if (static const bool on = std::getenv("BASALT_KRATER_ZEROS") != nullptr; on) {   // Krater: how many columns the down product needs
+            static std::atomic<int64_t> all{0}, live{0}, uni{0}, uall{0}, calls{0};
+            int64_t n = 0, u = 0;
+            for (int r = r0; r < r1; ++r) {
+                int any = 0;
+                for (int t = 0; t < nt; ++t) n += ff[t][r] != 0.f, any |= ff[t][r] != 0.f;
+                u += any;
+            }
+            all += (int64_t) nt * (r1 - r0), live += n;
+            if (nt > 1) uni += u, uall += r1 - r0;
+            if (++calls % 200000 == 0)
+                basalt::log::info("basalt", "ZEROS: %.1f %% of the values are not zero; with several tokens per expert %.1f %% of the columns",
+                                  100. * live / all, uall ? 100. * uni / uall : 0.);
+        }
         return;
     }
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
@@ -535,6 +551,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         return;
     }
     const int n = (int) f.n_ff;
+    if (f.down_by_cols) {   // only set where the kernel runs (core::ExpertTier::open)
+        mxfp4_512_down_cols(blob + f.down_off, n, hq, nt, out, r0, r1);
+        return;
+    }
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
     if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512)) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);

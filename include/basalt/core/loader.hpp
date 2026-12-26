@@ -33,6 +33,7 @@ enum class Conv : uint8_t {
     WidenF16,    ///< fp16 -> f32, exact
     Bf16ToF32,   ///< bf16 -> f32, exact
     Bf16ToQ8_0,  ///< bf16 -> ggml's block_q8_0 (34 bytes per 32 elements), rounded as quantize_bf16_q8_0
+    TailCols,    ///< `keep` bytes as they are, then an MXFP4 matrix of `cols` columns into the column form (mxfp4_col.hpp)
     Bf16ToQ4_0,  ///< bf16 -> ggml's block_q4_0 (18 bytes per 32 elements), rounded as quantize_bf16_q4_0
 };
 
@@ -59,6 +60,8 @@ struct LoadItem {
     void* dev = nullptr;             ///< in memory of device `device`
     int device = 0;
     Conv conv = Conv::Copy;
+    uint64_t keep = 0;               ///< Conv::TailCols
+    uint32_t cols = 0;
     uint64_t count = kOut;           ///< bytes the bar counts for the item (0: counted elsewhere)
     const char* part = nullptr;      ///< a part of the start's total of its own, by this name (a string that outlives
                                      ///< the plan), instead of its destination's: `n-gram table`

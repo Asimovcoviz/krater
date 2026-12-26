@@ -51,6 +51,12 @@ public:
 
     /// A drafter with stated chances: the window (1 + up to `n` drafts) with the most expected tokens per ms.
     int window(const float* chance, int n) const;
+    /// window() for drafts that were DRAWN and are verified against their draw's probabilities: whether draft j goes in is
+    /// decided from the chances of drafts 0..j alone (each is known before draft j is drawn; the later ones depend on what was
+    /// drawn). A choice that looks at the later ones favours some draws over others, and the reply's distribution shifts.
+    /// `horizon`: the most drafts any chain could have. A drafter that stops its chain early must not show by its length what
+    /// was drawn: the drafts it left out count like the last one known (0: n).
+    int window_drawn(const float* chance, int n, int horizon = 0) const;
     /// Whether window(chance, n) can hold draft `j` (from 0) when only the chances of drafts 0..j are known: the later
     /// ones are taken at the best rate a stated chance can have. False means every window of those drafts leaves draft j
     /// out, so a drafter that makes its drafts in turn can stop before it.

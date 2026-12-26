@@ -3,6 +3,11 @@
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#if defined(BASALT_BACKEND_HIP)
+#include "../../../../kernels/krater_prefetch.hpp"
+#endif
+#include <algorithm>
 #include "basalt/models/qwen4exp/kernels/gdn_dec_hip.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -127,6 +132,12 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
         ra.early_trigger = pdl;   // PDL2: the out projection stages its weights
         ra.single_in_place = !v_.batch_rec_ && n == 1 && v_.gdn_in_place_;
+#if defined(BASALT_BACKEND_HIP)
+        if (wout->native_data != nullptr) {   // the output projection's first rows
+            ra.next_w = wout->native_data;
+            ra.next_bytes = std::min((size_t) N * basalt::kernels::iq_row_bytes(wout->native_type, ZV), (size_t) krater_prefetch(0) << 20);
+        }
+#endif
         {
             PdlScope pr(pdl);
             if (!v_.batch_rec_ && dec_gdn_rec_hip_supported(ra, n)) dec_gdn_rec_hip(ra, n, cs);

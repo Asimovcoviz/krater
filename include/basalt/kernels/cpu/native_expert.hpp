@@ -19,9 +19,9 @@ namespace basalt::kernels::cpu {
 /// activation is n_embd floats and can be larger: size a per-token row with `native_act_stride()`.
 inline constexpr size_t kNativeActBytes = 6144;
 /// The widest expert intermediate a native layer may have (the float buffers between gate/up and down).
-inline constexpr int kNativeMaxFF = 2304;
-/// Bytes of the largest down activation (2304 values as float for STQ/EXL3, or Q8_K / Q8_0).
-inline constexpr size_t kNativeHBytes = 9216;
+inline constexpr int kNativeMaxFF = 4096;   // Krater: Mistral 5 Nano's experts are 4096 wide
+/// Bytes of the largest down activation (4096 values as float for STQ/EXL3, or Q8_K / Q8_0).
+inline constexpr size_t kNativeHBytes = 16384;
 /// `NativeFmt::gu_act` / `d_act` of a layer whose activation is the floats themselves (ggml F32).
 inline constexpr int kNativeActF32 = 0;
 
@@ -46,6 +46,7 @@ struct NativeFmt {
     float gate_softcap = 0.f, up_softcap = 0.f;   ///< > 0: the softcapped SwiGLU (swiglu.hpp); the caller sets them
     bool gelu = false;                  ///< the GELU gate (swiglu.hpp); the caller sets it
     float relu2_cap = 0.f;              ///< > 0: no gate rows, h = relu(c tanh(u / c))^2 (native_fmt_gateless)
+    bool down_by_cols = false;          ///< the down rows in the column form (kernels/mxfp4_col.hpp): whole stripes of 128 rows a call
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for

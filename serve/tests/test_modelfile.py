@@ -202,6 +202,14 @@ class Vision(Tmp):
         self.assertEqual(cfg["vision"]["engine_bin"], cfg["engine_bin"])   # the encoder is the engine process
         self.assertEqual(cfg["vision"]["mode"], "dynamic")
 
+    def test_in_engine_vision_reads_a_tower_among_the_packs_tensors(self):
+        meta = {"gguf_kv": {"general.architecture": "mistral5", "mistral5.vision.block_count": 30}}
+        cfg = modelfile.model_config(modelfile.ModelSpec(self.build(meta=meta), vision="dynamic"), str(self.engine_bin))
+        self.assertIn("--vision", cfg["args"])
+        with self.assertRaisesRegex(ValueError, "projector"):
+            modelfile.model_config(modelfile.ModelSpec(self.build(meta={"gguf_kv": {"general.architecture": "mistral5"}}),
+                                                       vision="dynamic"), str(self.engine_bin))
+
     def test_error_when_the_sidecar_is_missing(self):
         path = self.build(vision=True)
         with self.assertRaisesRegex(ValueError, "basalt-vision"):

@@ -9,9 +9,12 @@
 // the next call, whose position says how many rows were kept, moves the kept state on by those rows (settle).
 #pragma once
 
+#include "basalt/kernels/bf16_jobs.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
+#include "basalt/core/krater_wait.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
@@ -36,6 +39,7 @@ constexpr int kGridRows = 16384;
 
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
+    bool shared = false;   // scratch ranges overlap (work_alloc's `share`): the decay products cannot be made before the experts run
     int R = 0;
     float *streams = nullptr;                                   // [R][kStreams][E]
     float *xa = nullptr, *xr = nullptr, *xf = nullptr;          // the mixer's, the routed experts' and the shared expert's input
@@ -81,7 +85,19 @@ struct Drafts {
     float* lp_h = nullptr;      // pinned
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
-    int pending = 0;
+    int pending = 0;            // the drafts launched
+    bool subset = false;        // they hold probabilities (a draft map's picks), else log probabilities
+    int want = 0;               // the drafts asked for: draft_end launches the rest as it needs them
+    int64_t keys = 0;           // the chain's key count
+    // drawn drafts (Krater): the chain's settings (and their pinned staging), each step's proposal [kMaxDrafts][kScreenDrawK]
+    kernels::ScreenDraw *how = nullptr, *how_h = nullptr;
+    int32_t* q_ids = nullptr;
+    float* q_p = nullptr;
+    kernels::ScreenCands* cands = nullptr;   // [kMaxDrafts], filled for BASALT_KRATER_PQ
+    bool drawn = false;         // the last chain's drafts are draws
+    int64_t pos = -1;           // its anchor's position, the anchor, and its drafts as handed on
+    int32_t anchor = -1, made[kMaxDrafts] = {};
+    int n_made = 0;
 };
 
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch (kRows rows),
@@ -125,6 +141,7 @@ public:
     bool init(std::string& err);
 
     // session_decode.cpp
+    model::Result prepare() override;   // Krater: the warm-up read
     model::Result decode_window(const model::DecodeRequest& r) override;
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
@@ -136,7 +153,12 @@ public:
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
+    bool draws_drafts() const override { return ds_.drawn; }
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
+    int max_copy_window() const override {   // BASALT_KRATER_COPY_ROWS: its rows (measuring)
+        static const int most = [] { const char* e = std::getenv("BASALT_KRATER_COPY_ROWS"); return e ? std::clamp(std::atoi(e), 1, kRows) : kCopyRows; }();
+        return m_.drafts() > 0 ? std::max(max_window(), most) : 1;
+    }
     int max_verify_window() const override { return kRows; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
@@ -229,15 +251,17 @@ private:
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
-    void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
+    /// Where the rows' decay products go and their stride (they may be made with the router's, before gdp(ab_done)).
+    float* gdp_ab(const Work& w, const BlockWeights& b, bool window, int64_t& ld) const;
+    void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, bool ab_done = false);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
-              float* out, bool xq = false, int state = -1);
+              float* out, bool xq = false, int state = -1, bool kw_done = false);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   bool keys_only, bool xq = false, int state = -1);
+                   bool keys_only, bool xq = false, int state = -1, bool kw_done = false);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
-    const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
+    const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, const basalt::kernels::Bf16Job* beside = nullptr);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
@@ -245,10 +269,24 @@ private:
     bool prompt_end(std::string& err);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
     void glu(Work& w, float* h, int64_t n);
+    void mlp_window(Work& w, const Mx8& up, const Mx8& down, const float* x, int rows, float* out, bool xq);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
     // session_mtp.cpp
+    void fuse_rows(Work& w, const float* h, int rows, float* out);
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
-    void draft_chain(int n, int64_t keys);
+    void draft_chain(int from, int to, int64_t keys);
+    bool draft_steps(int from, int to, std::string& err);
+    void record_pq(const model::DecodeRequest& r);   // BASALT_KRATER_PQ=FILE
+    void record_head(int rows);
+    // Krater: a window's head waits for draw (late_): its picks come from the head's 2-bit copy where the request allows it,
+    // else from the full head, which full_head launches into logits_ when something asks for them.
+    bool head_late(bool window) const;
+    bool full_head(bool wait = false);   // wait: the logits are read outside the stream
+    bool picked(int rows, const model::DecodeRequest& r, int t0, std::string& err);
+    bool late_ = false;     // logits_ has not been made for the last window's rows
+    bool listed_ = false;   // the picks under way came from the copy
+    kernels::SamplerParams drawn_sp_;
+    cudaError_t polled(core::KraterWait& w);   // the marked end of stream_, its time as gpu_wait
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
     void draft_rows(int rows, int n, int64_t keys);
@@ -280,15 +318,17 @@ private:
     float* logits_ = nullptr;                // [kRows][V]
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [kRows][E] the last window's rows' final normed states
-    float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
+    float* mtap_ = nullptr;                  // [kRows][E] the same rows as the MTP block reads them: tap_, or fused (fuse_rows)
+    float* h_last_ = nullptr;                // [E] the previous state, immediately before mtap_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row
     Drafts ds_;
+    core::KraterWait wait_, draft_wait_;     // a window's end, the drafts' end
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
-    cudaEvent_t stage_ev_[kStage] = {};
+    core::KraterWait stage_read_[kStage];   // the card has read the slot
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;

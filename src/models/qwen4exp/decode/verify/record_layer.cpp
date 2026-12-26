@@ -30,6 +30,10 @@
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#if defined(BASALT_BACKEND_HIP)
+#include "../../../../kernels/krater_prefetch.hpp"
+#endif
+#include <cstdlib>
 #include <algorithm>
 #include <exception>
 #include <string>
@@ -340,14 +344,23 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // eliminating the separate native_quantize_q8_1 launch inside shared_expert_multi.
 #if defined(BASALT_BACKEND_HIP)
     const bool ffn_hc_q8 = dec_hc && read_q8 && !router_hc && !sh_fork && !g.dense() && n == 1;
+    // LOCAL PATCH (RX 7900 XTX): at 2..8 rows the read writes the one set of q8_1 rows that both the shared expert and
+    // the grouped experts read (nat_xq_), instead of quantizing mixed_ twice in launches of their own.
+    static const bool ffn_q8_multi = [] { const char* e = std::getenv("BASALT_FFN_Q8_FUSE"); return e == nullptr || std::atoi(e) != 0; }();
+    const auto& el_q8 = basalt::kernels::cpu::expert_layout();
+    static const int kr_min_n = [] { const char* e = std::getenv("BASALT_KRATER_T1"); return e == nullptr || std::atoi(e) != 0 ? 1 : 2; }();
+    const bool ffn_hc_q8_n = ffn_q8_multi && dec_hc && read_q8 && !router_hc && !sh_fork && !g.dense() && !dm && n >= kr_min_n && n <= 8 &&
+                             v_.nat_xq_ != nullptr && v_.tile_type(l) == 0 && N % 32 == 0 && el_q8.native &&
+                             el_q8.fmt[(size_t) l].gu_act != basalt::kernels::cpu::kNativeActF32;
 #else
-    constexpr bool ffn_hc_q8 = false;
+    constexpr bool ffn_hc_q8 = false, ffn_hc_q8_n = false;
 #endif
     {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc) {
             HcFusedArgs h = hc_args(1, true, v_.inj_, v_.inj2_);
-            if (ffn_hc_q8) h.xq = v_.xq_;
+            if (ffn_hc_q8_n) h.xq = v_.nat_xq_;
+            else if (ffn_hc_q8) h.xq = v_.xq_;
             // the router's launch follows (PDL, its blocks wait for the read): its blocks start with the read
             if (pdl && !router_hc && router_multi && !g.dense()) h.next_early = true;
             if (router_hc) {
@@ -397,7 +410,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                          ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
                          !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
                                                          (int) N, (int) g.n_ff));
-    bool nat_q8_done = false;
+    bool nat_q8_done = ffn_hc_q8_n;
     if (routed) {
     } else if (router_multi) {
         try {
@@ -406,10 +419,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             const bool fused_route_pair_t1 =
                 n == 1 && sh_pair && route_planned && !sh_fork && (N & 1) == 0 &&
                 ((NE == 256 && K == 8) || (NE == 512 && K == 10));
+            const bool fused_route_pair_multi =
+                n >= 2 && n <= 8 && n * (int) K <= 64 && sh_pair && route_planned && !sh_fork && (N & 1) == 0 &&
+                ((NE == 256 && K == 8) || (NE == 512 && K == 10));
 #else
             const bool fused_route_pair_t1 = false;
+            const bool fused_route_pair_multi = false;
 #endif
-            if (!fused_route_pair_t1) {
+            if (!fused_route_pair_t1 && !fused_route_pair_multi) {
                 if (sh_pair) {
                     bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, NE,
                                              (const uint16_t*) w_gi->data, v_.sh_g_, 1, 1, N, n, cs);
@@ -426,7 +443,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 pa.plan = v_.plan_; pa.capx = (long long) v_.max_t_ * K; pa.plan_err = v_.m_plan_err_;
                 pa.tally = v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr;
 #if defined(BASALT_BACKEND_HIP)
-                if (n == 1 && !dm && v_.tile_type(l) == 0 && (N % 32 == 0) &&
+                if (n == 1 && !nat_q8_done && !dm && v_.tile_type(l) == 0 && (N % 32 == 0) &&
                     basalt::kernels::cpu::expert_layout().native &&
                     basalt::kernels::cpu::expert_layout().fmt[(size_t) l].gu_act != basalt::kernels::cpu::kNativeActF32) {
                     pa.q8_x = xm;
@@ -438,6 +455,15 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                     native_router_bf16_pair_plan_t1(v_.mixed_, (const uint16_t*) w_router->data, v_.logits_, (int) NE,
                                                     (const uint16_t*) w_gi->data, v_.sh_g_, (int) N, v_.ids_, v_.w_,
                                                     (int) K, g.norm_topk, pa, cs);
+                } else if (fused_route_pair_multi) {
+                    const WeightRef* nw[2] = {w_sg, w_su};
+                    for (int r = 0; r < 2 && r < krater_prefetch(1); ++r) {
+                        if (nw[r]->native_data == nullptr) continue;
+                        pa.next_w[r] = nw[r]->native_data; pa.next_bytes[r] = (size_t) g.n_ff * basalt::kernels::iq_row_bytes(nw[r]->native_type, N);
+                    }
+                    native_router_bf16_pair_plan_multi(v_.mixed_, (const uint16_t*) w_router->data, v_.logits_, (int) NE,
+                                                       (const uint16_t*) w_gi->data, v_.sh_g_, (int) N, n, v_.ids_, v_.w_,
+                                                       (int) K, g.norm_topk, pa, cs);
                 } else {
                     native_router_plan(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, g.norm_topk, pa, cs);
                 }
@@ -542,15 +568,36 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
         nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
         if (!sh_fork && nat_q8_done && sh_pair && wsd->native_type == basalt::kernels::kNativeI8Row) {
-            nsw.q8_1 = v_.nat_xq_;
+            nsw.q8_1 = v_.nat_xq_;   // the routed experts read these rows after the shared expert
             nsw.x_q8_ready = true;
+            nsw.hidden_q8 = v_.xq_;
+        } else if (ffn_hc_q8_n) {
+            nsw.q8_1 = v_.nat_xq_;   // the routed experts read these rows after the shared expert
+            nsw.x_q8_ready = true;
+            nsw.hidden_q8 = v_.xq_;
         } else if (ffn_hc_q8) {
             nsw.q8_1 = v_.xq_;
             nsw.x_q8_ready = true;
         } else {
             nsw.q8_1 = sh_fork ? v_.sh_xq_ : v_.xq_;
         }
-        {
+        kr_sh = {};
+        // LOCAL PATCH (Krater): the shared expert inside the grouped experts' launches (post)
+        static const bool kr_on = [] { const char* e = std::getenv("BASALT_KRATER_MOE"); return e == nullptr || std::atoi(e) != 0; }();
+        if (kr_on && ffn_hc_q8_n && !sh_read && sh_pair && v_.ar_on() && wsg->native_type == kNativeI8Row &&
+            wsu->native_type == kNativeI8Row && wsd->native_type == kNativeI8Row) {
+            const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
+            KraterShared k;
+            k.w_gate = wsg->native_data; k.w_up = wsu->native_data; k.w_down = wsd->native_data;
+            k.gate = v_.sh_gate_; k.up = v_.sh_up_; k.g = v_.sh_g_; k.hq = v_.xq_; k.out = v_.shared_;
+            k.k = (int) K; k.weights = v_.w_;
+            static const int kr_comb = [] { const char* e = std::getenv("BASALT_KRATER_COMB"); return e == nullptr ? 3 : std::atoi(e); }();
+            if (n >= kr_comb) k.sum = v_.bo_;
+            k.n_tok = n; k.n_embd = (int) N; k.n_ff = (int) g.n_ff;
+            if (krater_moe_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type), k, (int64_t) n * K))
+                kr_sh = k;
+        }
+        if (kr_sh.n_tok == 0) {
         try {
             PdlScope psh(false);   // the side chain's kernels follow each other
             if (sh_read)

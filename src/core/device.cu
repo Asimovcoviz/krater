@@ -1,6 +1,8 @@
 // src/core/device.cu - the CUDA side of the runtime core.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/krater_wait.hpp"
+#include "basalt/core/small_copy.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/dynlib.hpp"
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -32,7 +35,58 @@ __global__ void poison_kernel(float* p, uint64_t n_floats) {
 }
 
 
+__global__ void gpu_flag_kernel(unsigned* p, unsigned v) { __threadfence_system(); *(volatile unsigned*) p = v; }
+
 }  // namespace
+
+namespace {
+__global__ void gpu_lap_kernel(unsigned long long* s, int id) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    const unsigned long long t = (unsigned long long) wall_clock64();
+    if (id >= 0 && s[0] != 0ull) s[1 + 2 * id] += t - s[0], s[2 + 2 * id] += 1ull;
+    s[0] = t;
+#endif
+}
+}  // namespace
+namespace {
+struct SmallCopies {
+    SmallCopy j[kSmallCopies];
+    unsigned end[kSmallCopies];   // the launch's words up to each one's last
+};
+__global__ void small_copy_kernel(SmallCopies c, unsigned words) {
+    for (unsigned i = blockIdx.x * 256 + threadIdx.x; i < words; i += gridDim.x * 256) {
+        int k = 0;
+        while (i >= c.end[k]) ++k;
+        const unsigned at = i - (k ? c.end[k - 1] : 0u);
+        static_cast<unsigned*>(c.j[k].dst)[at] = static_cast<const unsigned*>(c.j[k].src)[at];
+    }
+}
+}  // namespace
+cudaError_t small_copy(std::initializer_list<SmallCopy> jobs, cudaStream_t stream) {
+    static const bool on = [] { const char* e = std::getenv("BASALT_KRATER_SMALL_COPY"); return !e || e[0] != '0'; }();
+    SmallCopies c{};
+    unsigned words = 0;
+    int n = 0;
+    bool fits = on && jobs.size() <= (size_t) kSmallCopies;
+    for (const SmallCopy& j : jobs) fits = fits && j.bytes % 4 == 0 && j.bytes < (size_t) 1 << 24;
+    if (!fits) {
+        for (const SmallCopy& j : jobs)
+            if (const cudaError_t e = cudaMemcpyAsync(j.dst, j.src, j.bytes, cudaMemcpyDefault, stream); e != cudaSuccess) return e;
+        return cudaSuccess;
+    }
+    for (const SmallCopy& j : jobs) {
+        if (j.bytes == 0) continue;
+        words += (unsigned) (j.bytes / 4);
+        c.j[n] = j, c.end[n++] = words;
+    }
+    if (words == 0) return cudaSuccess;
+    const unsigned blocks = (words + 255) / 256;
+    small_copy_kernel<<<blocks < 2048u ? blocks : 2048u, 256, 0, stream>>>(c, words);
+    return cudaGetLastError();
+}
+void gpu_lap(unsigned long long* s, int id, void* stream) { gpu_lap_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(s, id); }
+
+void gpu_flag(unsigned* p, unsigned v, void* stream) { gpu_flag_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(p, v); }
 
 namespace {
 std::atomic<int> g_plan_device{-1};   // plan_sms_device

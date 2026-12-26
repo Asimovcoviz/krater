@@ -142,15 +142,43 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
     const int64_t base = row_base_from(r, row_pos0(r));
     const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - base;   // the row's chunks from the first split's
     const int used = (int) max((int64_t) 1, min((int64_t) gx, chunks));
-    float m = kNeg;
+    float m = kNeg, l = 0.0f, a = 0.0f;
+#if defined(BASALT_HIP_GFX11)
+    // Krater: eight splits in flight (one at a time waits for the memory used times); the same sums in the same order
+    constexpr int F = 8;
+    for (int b = 0; b < used; b += F) {
+        float v[F];
+#pragma unroll
+        for (int k2 = 0; k2 < F; ++k2) v[k2] = p[min(b + k2, used - 1) * (HD + 2)];
+#pragma unroll
+        for (int k2 = 0; k2 < F; ++k2) m = fmaxf(m, v[k2]);
+    }
+    for (int b = 0; b < used; b += F) {
+        float v[F], n[F], x[F];
+#pragma unroll
+        for (int k2 = 0; k2 < F; ++k2) {
+            const float* pb = p + min(b + k2, used - 1) * (HD + 2);
+            v[k2] = pb[0];
+            n[k2] = pb[1];
+            x[k2] = pb[2 + d];
+        }
+#pragma unroll
+        for (int k2 = 0; k2 < F; ++k2) {
+            const float w = exp2f(v[k2] - m), l2 = fmaf(n[k2], w, l), a2 = fmaf(x[k2], w, a);
+            const bool ok = b + k2 < used;
+            l = ok ? l2 : l;
+            a = ok ? a2 : a;
+        }
+    }
+#else
     for (int b = 0; b < used; ++b) m = fmaxf(m, p[(int64_t) b * (HD + 2)]);
-    float l = 0.0f, a = 0.0f;
     for (int b = 0; b < used; ++b) {
         const float* pb = p + (int64_t) b * (HD + 2);
         const float w = exp2f(pb[0] - m);
         l = fmaf(pb[1], w, l);
         a = fmaf(pb[2 + d], w, a);
     }
+#endif
     const float o = a / l;
     const int64_t i = ((int64_t) row * n_head + h) * HD + d;
     if (out) out[i] = o;

@@ -77,7 +77,9 @@ double probe_h2d_gbps(std::string* samples) {
     if (samples != nullptr) samples->clear();
     for (int b = 0; b < kBursts && ok; ++b) {
         const double s = ms[b] > 0.01f ? (double) kBytes / (ms[b] * 1e-3) / 1e9 : -1.0;
-        bw = std::max(bw, s);
+        // HIP on Windows stamps an event now and then before its copy: 1,700 to 6,400 GB/s. No x16 slot passes 130, and
+        // what follows from the rate (how a prompt is read) must not differ from start to start.
+        if (s < 130.0) bw = std::max(bw, s);
         if (samples != nullptr) {
             char buf[32];
             std::snprintf(buf, sizeof(buf), "%s%.1f", b == 0 ? "" : " ", s);

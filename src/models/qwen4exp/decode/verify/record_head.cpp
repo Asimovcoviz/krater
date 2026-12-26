@@ -100,6 +100,7 @@ bool Verifier::WindowRecorder::head() {
                 };
                 if (v_.head_->i8p() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
+                    stamp(g.n_layers, 5);
                     // the list's rows exact, the rest bounded by their top 6 bits; the list length is the device's
                     // head_keep_d_ (the request's, 0: every row exact), so one recorded window serves every request
                     if (v_.head_keep_d_ != nullptr && T <= i8p_vhead_columns())
@@ -161,10 +162,13 @@ bool Verifier::WindowRecorder::head() {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
+        // Krater: a solo window's argmax is launched behind the graph, and only for a request that takes it (run_begin): on
+        // HIP it is one work group a row, walking the whole vocabulary, for a result a sampled request never reads.
         SamplerParams sp;
         sp.greedy = true;
         sp.temperature = 0.0f;
-        sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
+        stamp(g.n_layers, 6);
+        if (v_.batch_rec_ || !argmax_after_graph()) sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
     }
     stamp(g.n_layers, 1);
     return true;

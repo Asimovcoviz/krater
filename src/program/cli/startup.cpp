@@ -130,6 +130,11 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // later (`kLazyKernelsMib`).  CUDA_MODULE_LOADING=EAGER restores the up-front load; batched serving sets it (below).
     const bool module_loading_set = std::getenv("CUDA_MODULE_LOADING") != nullptr;
     if (!module_loading_set) basalt::platform::set_env("CUDA_MODULE_LOADING", "LAZY");
+#if defined(_WIN32) && defined(BASALT_BACKEND_HIP)
+    // Krater: the HIP runtime on Windows keeps freed card memory (3 GB seen after two prompts) and only gives it to takes
+    // of a like size; the next ones then come from host memory. 0: freed memory goes back to the driver at once.
+    if (!std::getenv("GPU_RESOURCE_CACHE_SIZE")) basalt::platform::set_env("GPU_RESOURCE_CACHE_SIZE", "0");
+#endif
     program::PackIdentity identity;
     if (const auto code = find_model(argc, argv, adapter, identity)) return *code;
     auto fill_adapter_meta = [&](CommonOptions& opts) {

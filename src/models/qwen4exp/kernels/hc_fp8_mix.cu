@@ -145,7 +145,12 @@ __device__ __forceinline__ std::uint16_t hip_e4m3_to_f16_bits(std::uint8_t c) {
 #endif
 
 __device__ __forceinline__ float hip_sigmoid(float x) {
+#if defined(BASALT_HIP_GFX11)
+    // Krater: the card's own exp2 and reciprocal (an ulp each) for some twenty instructions that round the last bit right
+    return __builtin_amdgcn_rcpf(1.0f + __expf(-x));
+#else
     return 1.0f / (1.0f + expf(-x));
+#endif
 }
 
 __device__ __forceinline__ float hip_warp32_sum(float v) {
@@ -169,10 +174,17 @@ struct HipInputs {
     int mode;   // 0 = None, 1 = Block, 2 = Parts
 };
 
-__global__ void __launch_bounds__(256)
-hip_hc_combine_norm_kernel(HipInputs in, std::uint16_t* __restrict__ xn_out) {
-    const int s = (int) blockIdx.x;
-    const int t = (int) blockIdx.y;
+// xn's value rounded to BF16; the WMMA kernels take it as the F16 of the same value (exact down to 2^-24)
+template <bool XF16>
+__device__ __forceinline__ std::uint32_t kr_xn_bits(float f) {
+    const std::uint16_t b = hip_f32_to_bf16_rn(f);
+    if constexpr (XF16) return (std::uint32_t) __builtin_bit_cast(std::uint16_t, (_Float16) hip_bf16_to_f32(b));
+    else return (std::uint32_t) b;
+}
+template <bool XF16>
+__device__ __forceinline__ void hip_combine_norm_body(HipInputs in, std::uint16_t* xn_out, int bx, int by) {
+    const int s = (int) bx;
+    const int t = (int) by;
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -245,12 +257,18 @@ hip_hc_combine_norm_kernel(HipInputs in, std::uint16_t* __restrict__ xn_out) {
     const float4 g0 = Wp[i0], g1 = Wp[i1];
     uint2* Xp = reinterpret_cast<uint2*>(xn_out + row * kHipWidth);
     uint2 o0, o1;
-    o0.x = (std::uint32_t) hip_f32_to_bf16_rn(v0.x * inv * g0.x) | ((std::uint32_t) hip_f32_to_bf16_rn(v0.y * inv * g0.y) << 16);
-    o0.y = (std::uint32_t) hip_f32_to_bf16_rn(v0.z * inv * g0.z) | ((std::uint32_t) hip_f32_to_bf16_rn(v0.w * inv * g0.w) << 16);
-    o1.x = (std::uint32_t) hip_f32_to_bf16_rn(v1.x * inv * g1.x) | ((std::uint32_t) hip_f32_to_bf16_rn(v1.y * inv * g1.y) << 16);
-    o1.y = (std::uint32_t) hip_f32_to_bf16_rn(v1.z * inv * g1.z) | ((std::uint32_t) hip_f32_to_bf16_rn(v1.w * inv * g1.w) << 16);
+    o0.x = kr_xn_bits<XF16>(v0.x * inv * g0.x) | (kr_xn_bits<XF16>(v0.y * inv * g0.y) << 16);
+    o0.y = kr_xn_bits<XF16>(v0.z * inv * g0.z) | (kr_xn_bits<XF16>(v0.w * inv * g0.w) << 16);
+    o1.x = kr_xn_bits<XF16>(v1.x * inv * g1.x) | (kr_xn_bits<XF16>(v1.y * inv * g1.y) << 16);
+    o1.y = kr_xn_bits<XF16>(v1.z * inv * g1.z) | (kr_xn_bits<XF16>(v1.w * inv * g1.w) << 16);
     Xp[i0] = o0;
     Xp[i1] = o1;
+}
+
+template <bool XF16>
+__global__ void __launch_bounds__(256)
+hip_hc_combine_norm_kernel(HipInputs in, std::uint16_t* __restrict__ xn_out) {
+    hip_combine_norm_body<XF16>(in, xn_out, (int) blockIdx.x, (int) blockIdx.y);
 }
 
 template <int NT>
@@ -658,14 +676,15 @@ hip_hc_combine_down_inject_t1_kernel(HipInputs in,
     __syncthreads();
 
     // Phase 2: up_mix (+ optional q8_1) reusing s_e4m3_lut already in LDS.
-    // Each block owns whole 32-column q8_1 blocks (2 iterations x 16 half-warps), avoiding global q8_1 atomics.
-    if ((int) blockIdx.x < (kHipWidth / 32)) {
-        const int hw = tid >> 4;   // 0..15 = column within 16-col half
+    // 128 blocks x 16 columns keeps all 96 CUs active in parallel; pairs of 16-col blocks
+    // coordinate once per 32-col q8_1 block when xq_out != nullptr.
+    if ((int) blockIdx.x < (kHipWidth / 16)) {
+        const int hw = tid >> 4;   // 0..15 = column within 16-col tile
         const int hl = tid & 15;   // 0..15 = 16-byte chunk along kHipRank (256)
         const int k = hl * 16;
         const float4* lp = reinterpret_cast<const float4*>(lo_out + k);
         const float4 ls[4] = {lp[0], lp[1], lp[2], lp[3]};
-        __shared__ float s_mix[32];
+        __shared__ int s_do_q8;
 
         auto hw16_sum = [](float v) -> float {
             v += __shfl_xor_sync(0xffffffffu, v, 8);
@@ -675,68 +694,75 @@ hip_hc_combine_down_inject_t1_kernel(HipInputs in,
             return v;
         };
 
-        for (int ib = (int) blockIdx.x; ib < (kHipWidth / 32); ib += (int) gridDim.x) {
+        for (int ib = (int) blockIdx.x; ib < (kHipWidth / 16); ib += (int) gridDim.x) {
+            const int col = ib * 16 + hw;
+            uint4 pks[kHipStreams];
 #pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const int col = ib * 32 + half * 16 + hw;
-                uint4 pks[kHipStreams];
-#pragma unroll
-                for (int s = 0; s < kHipStreams; ++s) {
-                    const int n = s * kHipWidth + col;
+            for (int s = 0; s < kHipStreams; ++s) {
+                const int n = s * kHipWidth + col;
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-                    using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
-                    const v4u32 pv = __builtin_nontemporal_load(
-                        reinterpret_cast<const v4u32*>(up_codes + (std::size_t) n * kHipRank) + hl);
-                    pks[s] = make_uint4(pv[0], pv[1], pv[2], pv[3]);
+                using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+                const v4u32 pv = __builtin_nontemporal_load(
+                    reinterpret_cast<const v4u32*>(up_codes + (std::size_t) n * kHipRank) + hl);
+                pks[s] = make_uint4(pv[0], pv[1], pv[2], pv[3]);
 #else
-                    pks[s] = reinterpret_cast<const uint4*>(up_codes + (std::size_t) n * kHipRank)[hl];
+                pks[s] = reinterpret_cast<const uint4*>(up_codes + (std::size_t) n * kHipRank)[hl];
 #endif
-                }
-                float g[kHipStreams];
+            }
+            float g[kHipStreams];
 #pragma unroll
-                for (int s = 0; s < kHipStreams; ++s) {
-                    const int n = s * kHipWidth + col;
-                    const std::uint32_t ws[4] = {pks[s].x, pks[s].y, pks[s].z, pks[s].w};
-                    float a = 0.0f;
+            for (int s = 0; s < kHipStreams; ++s) {
+                const int n = s * kHipWidth + col;
+                const std::uint32_t ws[4] = {pks[s].x, pks[s].y, pks[s].z, pks[s].w};
+                float a = 0.0f;
 #pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        const std::uint32_t p = ws[q];
-                        float wf0, wf1, wf2, wf3;
+                for (int q = 0; q < 4; ++q) {
+                    const std::uint32_t p = ws[q];
+                    float wf0, wf1, wf2, wf3;
 #if BASALT_HIP_HW_FP8
-                        hip_e4m3x4_to_f32(p, wf0, wf1, wf2, wf3);
+                    hip_e4m3x4_to_f32(p, wf0, wf1, wf2, wf3);
 #elif defined(BASALT_HIP_GFX11)
-                        wf0 = s_e4m3_lut[p & 0xffu];
-                        wf1 = s_e4m3_lut[(p >> 8) & 0xffu];
-                        wf2 = s_e4m3_lut[(p >> 16) & 0xffu];
-                        wf3 = s_e4m3_lut[p >> 24];
+                    wf0 = s_e4m3_lut[p & 0xffu];
+                    wf1 = s_e4m3_lut[(p >> 8) & 0xffu];
+                    wf2 = s_e4m3_lut[(p >> 16) & 0xffu];
+                    wf3 = s_e4m3_lut[p >> 24];
 #else
-                        wf0 = hip_e4m3_to_f32_alu((std::uint8_t) (p & 0xffu));
-                        wf1 = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 8) & 0xffu));
-                        wf2 = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 16) & 0xffu));
-                        wf3 = hip_e4m3_to_f32_alu((std::uint8_t) (p >> 24));
+                    wf0 = hip_e4m3_to_f32_alu((std::uint8_t) (p & 0xffu));
+                    wf1 = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 8) & 0xffu));
+                    wf2 = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 16) & 0xffu));
+                    wf3 = hip_e4m3_to_f32_alu((std::uint8_t) (p >> 24));
 #endif
-                        a = (q == 0) ? (wf0 * ls[0].x) : fmaf(wf0, ls[q].x, a);
-                        a = fmaf(wf1, ls[q].y, a);
-                        a = fmaf(wf2, ls[q].z, a);
-                        a = fmaf(wf3, ls[q].w, a);
-                    }
-                    const float sum = hw16_sum(a);
-                    if (hl == 0) {
-                        const float scale = hip_bf16_to_f32(up_scales[n]);
-                        const float x = hip_bf16_to_f32(xn[n]);
-                        g[s] = __fmul_rn(x, hip_sigmoid(sum * scale));
-                    }
+                    a = (q == 0) ? (wf0 * ls[0].x) : fmaf(wf0, ls[q].x, a);
+                    a = fmaf(wf1, ls[q].y, a);
+                    a = fmaf(wf2, ls[q].z, a);
+                    a = fmaf(wf3, ls[q].w, a);
                 }
+                const float sum = hw16_sum(a);
                 if (hl == 0) {
-                    const float mv = 0.25f * (((g[0] + g[1]) + g[2]) + g[3]);
-                    mixed_out[col] = mv;
-                    s_mix[half * 16 + hw] = mv;
+                    const float scale = hip_bf16_to_f32(up_scales[n]);
+                    const float x = hip_bf16_to_f32(xn[n]);
+                    g[s] = __fmul_rn(x, hip_sigmoid(sum * scale));
                 }
+            }
+            if (hl == 0) {
+                mixed_out[col] = 0.25f * (((g[0] + g[1]) + g[2]) + g[3]);
             }
             if (xq_out != nullptr) {
                 __syncthreads();
-                if (tid < 32) {
-                    const float xi = s_mix[tid];
+                const int qb = ib >> 1;
+                if (tid == 0) {
+                    __threadfence();
+                    const unsigned prev =
+                        __hip_atomic_fetch_add(&g_hip_q8_cnt[qb], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                    s_do_q8 = (prev == 1u) ? 1 : 0;
+                    if (prev == 1u) {
+                        __hip_atomic_store(&g_hip_q8_cnt[qb], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                }
+                __syncthreads();
+                if (s_do_q8 && tid < 32) {
+                    const volatile float* vm = mixed_out;
+                    const float xi = vm[qb * 32 + tid];
                     float amax = fabsf(xi);
                     float sum = xi;
 #pragma unroll
@@ -746,10 +772,9 @@ hip_hc_combine_down_inject_t1_kernel(HipInputs in,
                     }
                     const float d = q8_1_finite(amax / 127.0f);
                     const std::int8_t q = q8_1_quant(xi, d, amax);
-                    xq_out[ib].qs[tid] = q;
-                    if (tid == 0) xq_out[ib].ds = q8_1_ds(d, sum);
+                    xq_out[qb].qs[tid] = q;
+                    if (tid == 0) xq_out[qb].ds = q8_1_ds(d, sum);
                 }
-                __syncthreads();
             }
         }
     }
@@ -886,6 +911,7 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
                           const std::uint8_t* __restrict__ up_codes,
                           const std::uint16_t* __restrict__ up_scales,
                           float* __restrict__ mixed_out,
+                          HipQ81Block* __restrict__ xq_out,
                           int T) {
     // 256 blocks (COLS=8) x 128 threads (8 half-warps of 16 lanes):
     // Each half-warp reads 16 lanes x 16 bytes (v4u32) = 256 bytes = 1 full row per load,
@@ -1045,6 +1071,43 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
         const int dd = tid & 7;
         const float sum = s_g[ti][0][dd] + s_g[ti][1][dd] + s_g[ti][2][dd] + s_g[ti][3][dd];
         mixed_out[(std::size_t) (t0 + ti) * kHipWidth + d0 + dd] = 0.25f * sum;
+    }
+    if constexpr (NT >= 2 && NT <= 8) {
+        if (xq_out != nullptr) {
+            __shared__ int s_q8_last;
+            __syncthreads();
+            const int qb = (int) blockIdx.x >> 2;
+            if (tid == 0) {
+                __threadfence();
+                const unsigned prev =
+                    __hip_atomic_fetch_add(&g_hip_q8_cnt[qb], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                s_q8_last = (prev == 3u) ? 1 : 0;
+                if (prev == 3u) {
+                    __hip_atomic_store(&g_hip_q8_cnt[qb], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+            __syncthreads();
+            if (s_q8_last) {
+                const int warp = tid >> 5;
+                const int lane = tid & 31;
+                for (int ti = warp; ti < nt; ti += 4) {
+                    const volatile float* vm = mixed_out + (std::size_t) (t0 + ti) * kHipWidth;
+                    const float xi = vm[qb * 32 + lane];
+                    float amax = fabsf(xi);
+                    float sum = xi;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                    }
+                    const float d = q8_1_finite(amax / 127.0f);
+                    const std::int8_t q = q8_1_quant(xi, d, amax);
+                    HipQ81Block* dst = xq_out + (std::size_t) (t0 + ti) * (kHipWidth / 32) + qb;
+                    dst->qs[lane] = q;
+                    if (lane == 0) dst->ds = q8_1_ds(d, sum);
+                }
+            }
+        }
     }
 }
 
@@ -1269,31 +1332,52 @@ hip_hc_up_mix_wmma_gfx12_kernel(const std::uint16_t* __restrict__ xn,
 #endif
 }
 
+// Krater (RX 7900 XTX): two E4M3 codes to two F16 values, exact (subnormals included), in four ALU instructions.  The
+// 256-entry table in the block's shared memory this replaces was the larger part of the down and up kernels' time.
+__device__ __forceinline__ std::uint32_t kr_fp8x2_f16(std::uint32_t p, std::uint32_t sel) {
+#if defined(BASALT_HIP_GFX11)
+    using v2s = short __attribute__((ext_vector_type(2)));
+    using v2h = _Float16 __attribute__((ext_vector_type(2)));
+    v2s a = __builtin_bit_cast(v2s, (std::uint32_t) __builtin_amdgcn_perm(0u, p, sel));
+    a >>= (short) 1;
+    const std::uint32_t b = __builtin_bit_cast(std::uint32_t, a) & 0xBFFFBFFFu;
+    const v2h k = {(_Float16) 256.f, (_Float16) 256.f};
+    return __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(v2h, b) * k);
+#else
+    (void) p; (void) sel; return 0u;
+#endif
+}
+__device__ __forceinline__ void kr_fp8x16_f16(uint4 w, std::uint32_t* o) {
+    const std::uint32_t v[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        o[2 * q] = kr_fp8x2_f16(v[q], 0x010c000cu);
+        o[2 * q + 1] = kr_fp8x2_f16(v[q], 0x030c020cu);
+    }
+}
+__device__ __forceinline__ float kr_f16_to_f32(std::uint32_t h) { return (float) __builtin_bit_cast(_Float16, (std::uint16_t) h); }
+
 template <int NT>
-__global__ void __launch_bounds__(256)
-hip_hc_down_inject_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
+__device__ __forceinline__ void hip_down_wmma11_body(const std::uint16_t* xn,
                                      const std::uint8_t* __restrict__ down_codes,
                                      const std::uint16_t* __restrict__ w_inject,
-                                     float* __restrict__ lo_part,
-                                     float* __restrict__ inject_out,
-                                     int T) {
+                                     float* lo_part,
+                                     float* inject_out,
+                                     int T, int bx, int by) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-    using v16bf16 = short __attribute__((ext_vector_type(16)));
+    using v16f16 = _Float16 __attribute__((ext_vector_type(16)));
     using v8f32   = float __attribute__((ext_vector_type(8)));
     constexpr int kArr = (NT > 0) ? NT : kHipTileT;
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int t0 = (int) blockIdx.y * kHipTileT;
+    const int t0 = (int) by * kHipTileT;
     const int nt = (NT == 0) ? ((T - t0) < kHipTileT ? (T - t0) : kHipTileT) : NT;
-    const int b = (int) blockIdx.x;
+    const int b = (int) bx;
     constexpr int kDownBlocks = (kHipRank / 16) * kHipDownKSplitGfx11;
 
     if (b < kDownBlocks) {
-        __shared__ std::uint16_t s_e4m3_bf16[256];
         __shared__ float s_part[8][kArr][16];
-        s_e4m3_bf16[tid] = (std::uint16_t) (__float_as_uint(hip_e4m3_to_f32_alu((std::uint8_t) tid)) >> 16);
-        __syncthreads();
 
         const int row0 = (b / kHipDownKSplitGfx11) * 16;
         const int ks = b % kHipDownKSplitGfx11;
@@ -1308,24 +1392,9 @@ hip_hc_down_inject_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
 #pragma unroll 4
         for (int kk = 0; kk < kWarpK; kk += 16) {
             const uint4 wp = *reinterpret_cast<const uint4*>(wptr + kk);
-            std::uint16_t wf[16];
-            wf[ 0] = s_e4m3_bf16[wp.x & 0xffu];
-            wf[ 1] = s_e4m3_bf16[(wp.x >> 8) & 0xffu];
-            wf[ 2] = s_e4m3_bf16[(wp.x >> 16) & 0xffu];
-            wf[ 3] = s_e4m3_bf16[wp.x >> 24];
-            wf[ 4] = s_e4m3_bf16[wp.y & 0xffu];
-            wf[ 5] = s_e4m3_bf16[(wp.y >> 8) & 0xffu];
-            wf[ 6] = s_e4m3_bf16[(wp.y >> 16) & 0xffu];
-            wf[ 7] = s_e4m3_bf16[wp.y >> 24];
-            wf[ 8] = s_e4m3_bf16[wp.z & 0xffu];
-            wf[ 9] = s_e4m3_bf16[(wp.z >> 8) & 0xffu];
-            wf[10] = s_e4m3_bf16[(wp.z >> 16) & 0xffu];
-            wf[11] = s_e4m3_bf16[wp.z >> 24];
-            wf[12] = s_e4m3_bf16[wp.w & 0xffu];
-            wf[13] = s_e4m3_bf16[(wp.w >> 8) & 0xffu];
-            wf[14] = s_e4m3_bf16[(wp.w >> 16) & 0xffu];
-            wf[15] = s_e4m3_bf16[wp.w >> 24];
-            v16bf16 va, vb;
+            std::uint32_t wf[8];
+            kr_fp8x16_f16(wp, wf);
+            v16f16 va, vb;
             __builtin_memcpy(&va, wf, 32);
             uint4 xp[2];
             if (xptr) {
@@ -1337,8 +1406,9 @@ hip_hc_down_inject_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
                 xp[1] = make_uint4(0u, 0u, 0u, 0u);
             }
             __builtin_memcpy(&vb, xp, 32);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va, vb, acc);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, vb, acc);
         }
+        asm volatile("" : : "v"(acc[0]));   // KRATER: the matrix instruction stays in front of the branch, whose lanes alone would feed it wrong inputs
         if (l_row < nt) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) s_part[warp][l_row][l_half + 2 * i] = acc[i];
@@ -1377,14 +1447,14 @@ hip_hc_down_inject_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
                 if (NT == 0 && ti >= nt) break;
                 const uint4 xp = *reinterpret_cast<const uint4*>(xn + (std::size_t) (t0 + ti) * kHipTotal + k);
                 float a = acc[ti];
-                a = fmaf(wf0, hip_bf16_to_f32((std::uint16_t) (xp.x & 0xffffu)), a);
-                a = fmaf(wf1, hip_bf16_to_f32((std::uint16_t) (xp.x >> 16)), a);
-                a = fmaf(wf2, hip_bf16_to_f32((std::uint16_t) (xp.y & 0xffffu)), a);
-                a = fmaf(wf3, hip_bf16_to_f32((std::uint16_t) (xp.y >> 16)), a);
-                a = fmaf(wf4, hip_bf16_to_f32((std::uint16_t) (xp.z & 0xffffu)), a);
-                a = fmaf(wf5, hip_bf16_to_f32((std::uint16_t) (xp.z >> 16)), a);
-                a = fmaf(wf6, hip_bf16_to_f32((std::uint16_t) (xp.w & 0xffffu)), a);
-                a = fmaf(wf7, hip_bf16_to_f32((std::uint16_t) (xp.w >> 16)), a);
+                a = fmaf(wf0, kr_f16_to_f32(xp.x & 0xffffu), a);
+                a = fmaf(wf1, kr_f16_to_f32(xp.x >> 16), a);
+                a = fmaf(wf2, kr_f16_to_f32(xp.y & 0xffffu), a);
+                a = fmaf(wf3, kr_f16_to_f32(xp.y >> 16), a);
+                a = fmaf(wf4, kr_f16_to_f32(xp.z & 0xffffu), a);
+                a = fmaf(wf5, kr_f16_to_f32(xp.z >> 16), a);
+                a = fmaf(wf6, kr_f16_to_f32(xp.w & 0xffffu), a);
+                a = fmaf(wf7, kr_f16_to_f32(xp.w >> 16), a);
                 acc[ti] = a;
             }
         }
@@ -1408,20 +1478,31 @@ hip_hc_down_inject_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
 
 template <int NT>
 __global__ void __launch_bounds__(256)
-hip_hc_up_mix_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
-                                const float* __restrict__ lo_part,
+hip_hc_down_inject_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
+                                     const std::uint8_t* __restrict__ down_codes,
+                                     const std::uint16_t* __restrict__ w_inject,
+                                     float* __restrict__ lo_part,
+                                     float* __restrict__ inject_out,
+                                     int T) {
+    hip_down_wmma11_body<NT>(xn, down_codes, w_inject, lo_part, inject_out, T, (int) blockIdx.x, (int) blockIdx.y);
+}
+
+template <int NT>
+__device__ __forceinline__ void hip_up_wmma11_body(const std::uint16_t* xn,
+                                const float* lo_part,
                                 const std::uint16_t* __restrict__ down_scales,
                                 const std::uint8_t* __restrict__ up_codes,
                                 const std::uint16_t* __restrict__ up_scales,
-                                float* __restrict__ mixed_out,
-                                int T) {
+                                float* mixed_out,
+                                HipQ81Block* xq_out,
+                                int T, int bx, int by) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     using v16f16 = _Float16 __attribute__((ext_vector_type(16)));
     using v8f32  = float __attribute__((ext_vector_type(8)));
     constexpr int COLS = 16;
     constexpr int kArr = (NT > 0) ? NT : kHipTileT;
-    const int d0 = (int) blockIdx.x * COLS;
-    const int t0 = (int) blockIdx.y * kHipTileT;
+    const int d0 = (int) bx * COLS;
+    const int t0 = (int) by * kHipTileT;
     const int nt = (NT > 0) ? NT : min(kHipTileT, T - t0);
     if (nt <= 0) return;
     const int tid = (int) threadIdx.x;
@@ -1429,12 +1510,10 @@ hip_hc_up_mix_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
     const int lane = tid & 31;
     const int l_row = lane & 15;
     const int l_half = lane >> 4;
-    __shared__ std::uint16_t s_e4m3_f16[256];
     __shared__ __align__(16) std::uint16_t s_lo_f16[kArr][kHipRank];
     __shared__ float s_part[kHipStreams][kArr][COLS];
     __shared__ float s_g[kArr][kHipStreams][COLS];
 
-    s_e4m3_f16[tid] = hip_e4m3_to_f16_bits((std::uint8_t) tid);
     const float dscale = hip_bf16_to_f32(down_scales[tid]) * 0.25f;
 #pragma unroll
     for (int ti = 0; ti < kArr; ++ti) {
@@ -1457,23 +1536,8 @@ hip_hc_up_mix_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
 #pragma unroll
     for (int kk = 0; kk < 128; kk += 16) {
         const uint4 wp = *reinterpret_cast<const uint4*>(wrow + kk);
-        std::uint16_t wf[16];
-        wf[ 0] = s_e4m3_f16[wp.x & 0xffu];
-        wf[ 1] = s_e4m3_f16[(wp.x >> 8) & 0xffu];
-        wf[ 2] = s_e4m3_f16[(wp.x >> 16) & 0xffu];
-        wf[ 3] = s_e4m3_f16[wp.x >> 24];
-        wf[ 4] = s_e4m3_f16[wp.y & 0xffu];
-        wf[ 5] = s_e4m3_f16[(wp.y >> 8) & 0xffu];
-        wf[ 6] = s_e4m3_f16[(wp.y >> 16) & 0xffu];
-        wf[ 7] = s_e4m3_f16[wp.y >> 24];
-        wf[ 8] = s_e4m3_f16[wp.z & 0xffu];
-        wf[ 9] = s_e4m3_f16[(wp.z >> 8) & 0xffu];
-        wf[10] = s_e4m3_f16[(wp.z >> 16) & 0xffu];
-        wf[11] = s_e4m3_f16[wp.z >> 24];
-        wf[12] = s_e4m3_f16[wp.w & 0xffu];
-        wf[13] = s_e4m3_f16[(wp.w >> 8) & 0xffu];
-        wf[14] = s_e4m3_f16[(wp.w >> 16) & 0xffu];
-        wf[15] = s_e4m3_f16[wp.w >> 24];
+        std::uint32_t wf[8];
+        kr_fp8x16_f16(wp, wf);
         v16f16 va, vb;
         __builtin_memcpy(&va, wf, 32);
         uint4 lp[2];
@@ -1488,6 +1552,7 @@ hip_hc_up_mix_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
         __builtin_memcpy(&vb, lp, 32);
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, vb, acc);
     }
+    asm volatile("" : : "v"(acc[0]));   // KRATER: the matrix instruction stays in front of the branch, whose lanes alone would feed it wrong inputs
     if (kh == 1 && l_row < nt) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) s_part[s][l_row][l_half + 2 * i] = acc[i];
@@ -1500,7 +1565,7 @@ hip_hc_up_mix_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
             const int n = s * kHipWidth + d0 + dd;
             const float sum = acc[i] + s_part[s][l_row][dd];
             const float scale = hip_bf16_to_f32(up_scales[n]);
-            const float x = hip_bf16_to_f32(xn[(std::size_t) (t0 + l_row) * kHipTotal + n]);
+            const float x = kr_f16_to_f32(xn[(std::size_t) (t0 + l_row) * kHipTotal + n]);
             s_g[l_row][s][dd] = x * hip_sigmoid(sum * scale);
         }
     }
@@ -1511,9 +1576,108 @@ hip_hc_up_mix_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
         const float sum = s_g[ti][0][dd] + s_g[ti][1][dd] + s_g[ti][2][dd] + s_g[ti][3][dd];
         mixed_out[(std::size_t) (t0 + ti) * kHipWidth + d0 + dd] = 0.25f * sum;
     }
+    // LOCAL PATCH (RX 7900 XTX): the second of the two 16-column blocks of a q8_1 block quantizes it here, which saves the
+    // separate quantize launch (the same scheme as the SIMT up mix, whose blocks are 8 columns wide).
+    if constexpr (NT >= 1 && NT <= 8) {
+        if (xq_out != nullptr) {
+            __shared__ int s_q8_last;
+            __syncthreads();
+            const int qb = (int) bx >> 1;
+            if (tid == 0) {
+                __threadfence();
+                const unsigned prev =
+                    __hip_atomic_fetch_add(&g_hip_q8_cnt[qb], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                s_q8_last = (prev == 1u) ? 1 : 0;
+                if (prev == 1u) __hip_atomic_store(&g_hip_q8_cnt[qb], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+            __syncthreads();
+            if (s_q8_last && warp < nt) {
+                const volatile float* vm = mixed_out + (std::size_t) (t0 + warp) * kHipWidth;
+                const float xi = vm[qb * 32 + lane];
+                float amax = fabsf(xi);
+                float sum = xi;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                    sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                }
+                const float d = q8_1_finite(amax / 127.0f);
+                const std::int8_t q = q8_1_quant(xi, d, amax);
+                HipQ81Block* dst = xq_out + (std::size_t) (t0 + warp) * (kHipWidth / 32) + qb;
+                dst->qs[lane] = q;
+                if (lane == 0) dst->ds = q8_1_ds(d, sum);
+            }
+        }
+    }
 #else
     (void) xn; (void) lo_part; (void) down_scales; (void) up_codes; (void) up_scales; (void) mixed_out; (void) T;
 #endif
+}
+
+template <int NT>
+__global__ void __launch_bounds__(256)
+hip_hc_up_mix_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
+                                const float* __restrict__ lo_part,
+                                const std::uint16_t* __restrict__ down_scales,
+                                const std::uint8_t* __restrict__ up_codes,
+                                const std::uint16_t* __restrict__ up_scales,
+                                float* __restrict__ mixed_out,
+                                HipQ81Block* __restrict__ xq_out,
+                                int T) {
+    hip_up_wmma11_body<NT>(xn, lo_part, down_scales, up_codes, up_scales, mixed_out, xq_out, T, (int) blockIdx.x, (int) blockIdx.y);
+}
+
+// Krater (RX 7900 XTX): a whole read in one launch. HIP on Windows puts a full barrier between launches (1.5..2 us each);
+// here the later stages' blocks wait on the card for the earlier ones' instead. A block only ever waits for blocks with a
+// smaller index, and the card starts blocks in index order: what a block waits for is already running, whether or not all
+// 228 blocks fit at once (at T = 8 only 192 do). Never reorder the stages. The last up block clears the counters.
+__device__ unsigned g_kr_hc_norm = 0u, g_kr_hc_down = 0u, g_kr_hc_up = 0u;
+// Release before the count, acquire once after the wait: an acquire inside the polling loop would drop L0 and L1 every
+// few cycles under the blocks that are still working.
+__device__ __forceinline__ void kr_arrive(unsigned* c) {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (threadIdx.x == 0) __hip_atomic_fetch_add(c, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+}
+__device__ __forceinline__ void kr_await(unsigned* c, unsigned n) {
+    if (threadIdx.x == 0)
+        while (__hip_atomic_load(c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < n) __builtin_amdgcn_s_sleep(1);
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+}
+template <int NT>
+__global__ void __launch_bounds__(256)
+krater_hc_read_kernel(HipInputs in, std::uint16_t* xn, const std::uint8_t* __restrict__ down_codes,
+                      const std::uint16_t* __restrict__ down_scales, const std::uint16_t* __restrict__ w_inject,
+                      const std::uint8_t* __restrict__ up_codes, const std::uint16_t* __restrict__ up_scales, float* lo_part,
+                      float* inject_out, float* mixed_out, HipQ81Block* xq_out, int n_down) {
+    constexpr int kNorm = kHipStreams * NT;
+    const int b = (int) blockIdx.x;
+    if (b < kNorm) {
+        hip_combine_norm_body<true>(in, xn, b % kHipStreams, b / kHipStreams);
+        kr_arrive(&g_kr_hc_norm);
+    } else if (b < kNorm + n_down) {
+        kr_await(&g_kr_hc_norm, (unsigned) kNorm);
+        hip_down_wmma11_body<NT>(xn, down_codes, w_inject, lo_part, inject_out, NT, b - kNorm, 0);
+        kr_arrive(&g_kr_hc_down);
+    } else {
+        kr_await(&g_kr_hc_down, (unsigned) n_down);
+        hip_up_wmma11_body<NT>(xn, lo_part, down_scales, up_codes, up_scales, mixed_out, xq_out, NT, b - kNorm - n_down, 0);
+        if (threadIdx.x == 0 &&
+            __hip_atomic_fetch_add(&g_kr_hc_up, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - kNorm - n_down - 1u) {
+            __hip_atomic_store(&g_kr_hc_norm, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&g_kr_hc_down, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&g_kr_hc_up, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
+
+int hip_gfx11_wmma_min_t() {
+    static const int v = [] {
+        const char* e = std::getenv("BASALT_HC_WMMA_MIN_T");
+        return e != nullptr ? std::atoi(e) : 4;
+    }();
+    return v;
 }
 
 template <int NT>
@@ -1528,9 +1692,18 @@ void launch_hip_down_up(const HipScratch& sc, const HipFp8Copy& down, const HipF
             sc.xn, sc.lo_part, down.scales, up.codes, up.scales, a.mixed, a.T);
         return;
     }
-    // On gfx11, the SIMT fast kernels avoid 16x16x16 WMMA zero-column waste and
-    // bank-conflicted LDS LUTs, while preserving bit-exact invariance across all T.
-    (void) sc.is_gfx11;
+    // LOCAL PATCH (RX 7900 XTX): wide windows fill the 16x16x16 WMMA tiles, so there the WMMA pair beats the SIMT fast
+    // kernels; narrow ones keep the SIMT path. BASALT_HC_WMMA_MIN_T sets the first WMMA width (default 4, measured; 0 = never, upstream).
+    if (sc.is_gfx11 && hip_gfx11_wmma_min_t() > 0 && a.T >= hip_gfx11_wmma_min_t()) {
+        const unsigned down_blocks =
+            (unsigned) ((kHipRank / 16) * kHipDownKSplitGfx11 + (a.w_inject != nullptr ? kHipStreams : 0));
+        hip_hc_down_inject_wmma_gfx11_kernel<NT><<<dim3(down_blocks, (unsigned) n_tiles, 1u), dim3(256u), 0, stream>>>(
+            sc.xn, down.codes, a.w_inject, sc.lo_part, a.w_inject != nullptr ? a.inject_out : nullptr, a.T);
+        hip_hc_up_mix_wmma_gfx11_kernel<NT><<<dim3((unsigned) (kHipWidth / 16), (unsigned) n_tiles, 1u), dim3(256u), 0, stream>>>(
+            sc.xn, sc.lo_part, down.scales, up.codes, up.scales, a.mixed,
+            a.T <= 8 ? reinterpret_cast<HipQ81Block*>(a.xq) : nullptr, a.T);   // (the caller quantizes T > 8)
+        return;
+    }
     const unsigned down_blocks = (unsigned) (kHipRank + (a.w_inject != nullptr ? kHipStreams : 0));
     hip_hc_down_inject_fast_kernel<NT><<<dim3(down_blocks, (unsigned) n_tiles, 1u), dim3(256u), 0, stream>>>(
         sc.xn, down.codes, down.scales, a.w_inject, sc.lo, a.w_inject != nullptr ? a.inject_out : nullptr, a.T);
@@ -1538,8 +1711,9 @@ void launch_hip_down_up(const HipScratch& sc, const HipFp8Copy& down, const HipF
         hip_hc_up_mix_t1_q8_kernel<<<dim3((unsigned) (kHipWidth / 8), 1u, 1u), dim3(128u), 0, stream>>>(
             sc.xn, sc.lo, up.codes, up.scales, a.mixed, reinterpret_cast<HipQ81Block*>(a.xq));
     } else {
+        HipQ81Block* xq_ptr = (NT >= 2 && NT <= 8 && n_tiles == 1) ? reinterpret_cast<HipQ81Block*>(a.xq) : nullptr;
         hip_hc_up_mix_fast_kernel<NT><<<dim3((unsigned) (kHipWidth / 8), (unsigned) n_tiles, 1u), dim3(128u), 0, stream>>>(
-            sc.xn, sc.lo, up.codes, up.scales, a.mixed, a.T);
+            sc.xn, sc.lo, up.codes, up.scales, a.mixed, xq_ptr, a.T);
     }
 }
 
@@ -1590,6 +1764,26 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
 
     (void) cudaGetLastError();
     const int n_tiles = (a.T + kHipTileT - 1) / kHipTileT;
+    static const int kr_min_t = [] { const char* e = std::getenv("BASALT_KRATER_HC"); return e == nullptr ? 1 : std::atoi(e); }();
+    if (sc.is_gfx11 && kr_min_t > 0 && a.T >= kr_min_t && a.T <= 8) {
+        const int n_down = (kHipRank / 16) * kHipDownKSplitGfx11 + (a.w_inject != nullptr ? kHipStreams : 0);
+        const auto go = [&](auto kernel) {
+            kernel<<<dim3((unsigned) (kHipStreams * a.T + n_down + kHipWidth / 16)), dim3(256u), 0, stream>>>(
+                in, sc.xn, down.codes, down.scales, a.w_inject, up.codes, up.scales, sc.lo_part,
+                a.w_inject != nullptr ? a.inject_out : nullptr, a.mixed, reinterpret_cast<HipQ81Block*>(a.xq), n_down);
+        };
+        switch (a.T) {
+            case 1: go(krater_hc_read_kernel<1>); break;
+            case 2: go(krater_hc_read_kernel<2>); break;
+            case 3: go(krater_hc_read_kernel<3>); break;
+            case 4: go(krater_hc_read_kernel<4>); break;
+            case 5: go(krater_hc_read_kernel<5>); break;
+            case 6: go(krater_hc_read_kernel<6>); break;
+            case 7: go(krater_hc_read_kernel<7>); break;
+            default: go(krater_hc_read_kernel<8>); break;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
     if (a.T == 1 && sc.is_gfx11) {
         static int fused_grid[64] = {};
         int dev = 0;
@@ -1600,7 +1794,7 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
             if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
                 cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_active, hip_hc_combine_down_inject_t1_kernel, 256, 0) == cudaSuccess &&
                 max_active >= 1 && prop.multiProcessorCount >= kHipStreams) {
-                const int cap = prop.multiProcessorCount * (max_active > 2 ? 2 : max_active);
+                const int cap = prop.multiProcessorCount * (max_active > 4 ? 4 : max_active);
                 fused_grid[dev] = cap < (kHipRank + kHipStreams) ? cap : (kHipRank + kHipStreams);
             } else {
                 fused_grid[dev] = -1;
@@ -1616,7 +1810,10 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
             return cudaGetLastError() == cudaSuccess;
         }
     }
-    hip_hc_combine_norm_kernel<<<dim3(kHipStreams, (unsigned) a.T, 1u), dim3(256u), 0, stream>>>(in, sc.xn);
+    if (sc.is_gfx11 && hip_gfx11_wmma_min_t() > 0 && a.T >= hip_gfx11_wmma_min_t())   // launch_hip_down_up's WMMA pair
+        hip_hc_combine_norm_kernel<true><<<dim3(kHipStreams, (unsigned) a.T, 1u), dim3(256u), 0, stream>>>(in, sc.xn);
+    else
+        hip_hc_combine_norm_kernel<false><<<dim3(kHipStreams, (unsigned) a.T, 1u), dim3(256u), 0, stream>>>(in, sc.xn);
     switch (a.T) {
         case 1: launch_hip_down_up<1>(sc, down, up, a, n_tiles, stream); break;
         case 2: launch_hip_down_up<2>(sc, down, up, a, n_tiles, stream); break;
@@ -1628,7 +1825,7 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
         case 8: launch_hip_down_up<8>(sc, down, up, a, n_tiles, stream); break;
         default: launch_hip_down_up<0>(sc, down, up, a, n_tiles, stream); break;
     }
-    if (a.xq != nullptr && (sc.is_gfx12 || a.T != 1)) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
+    if (a.xq != nullptr && (sc.is_gfx12 || a.T < 1 || a.T > 8)) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     return cudaGetLastError() == cudaSuccess;
 }
 

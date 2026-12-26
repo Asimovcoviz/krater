@@ -11,6 +11,7 @@
 
 #if !defined(BASALT_BACKEND_HIP)
 
+#include <cstdlib>
 #include <cuda_runtime.h>
 #if defined(BASALT_GPU_INCLUDE_BLAS)
 #include <cublas_v2.h>
@@ -47,6 +48,8 @@ inline constexpr const char* kBackendName = "CUDA";
 #endif
 #endif
 
+
+#include "basalt/gpu/host_alias.hpp"
 
 #define CUDART_VERSION 12000
 #ifndef CUDART_CB
@@ -206,12 +209,19 @@ inline cudaError_t cudaInitDevice(int device, unsigned int /*deviceFlags*/ = 0, 
 inline cudaError_t cudaMemGetInfo(size_t* free_bytes, size_t* total_bytes) {
     return hipMemGetInfo(free_bytes, total_bytes);
 }
+// Krater, a test: BASALT_KRATER_POISON=N fills every fresh device block with the byte N (255: NaN as a float, -1 as an index), so
+// that a kernel reading what nobody wrote shows it in every run and not only when an earlier process left something there.
+inline hipError_t krater_poison(hipError_t e, void* p, size_t size) {
+    static const int byte = std::getenv("BASALT_KRATER_POISON") ? std::atoi(std::getenv("BASALT_KRATER_POISON")) : -1;
+    if (e == hipSuccess && byte >= 0 && p != nullptr && size > 0) hipMemset(p, byte, size), hipDeviceSynchronize();
+    return e;
+}
 inline cudaError_t cudaMalloc(void** devPtr, size_t size) {
-    return hipMalloc(devPtr, size);
+    return krater_poison(hipMalloc(devPtr, size), devPtr ? *devPtr : nullptr, size);
 }
 template <typename T>
 inline cudaError_t cudaMalloc(T** devPtr, size_t size) {
-    return hipMalloc(reinterpret_cast<void**>(devPtr), size);
+    return cudaMalloc(reinterpret_cast<void**>(devPtr), size);
 }
 inline cudaError_t cudaFree(void* devPtr) {
     return hipFree(devPtr);
@@ -234,10 +244,14 @@ inline cudaError_t cudaFreeHost(void* ptr) {
     return hipHostFree(ptr);
 }
 inline cudaError_t cudaHostRegister(void* ptr, size_t size, unsigned int flags) {
-    return hipHostRegister(ptr, size, flags);
+    const hipError_t e = hipHostRegister(ptr, size, flags);
+    if (e == hipSuccess) basalt::gpu::HostAlias::get().added(ptr, size);
+    return e;
 }
 inline cudaError_t cudaHostUnregister(void* ptr) {
-    return hipHostUnregister(ptr);
+    const hipError_t e = hipHostUnregister(ptr);
+    if (e == hipSuccess) basalt::gpu::HostAlias::get().removed(ptr);
+    return e;
 }
 inline cudaError_t cudaHostGetDevicePointer(void** pDevice, void* pHost, unsigned int flags) {
     return hipHostGetDevicePointer(pDevice, pHost, flags);
@@ -251,11 +265,18 @@ inline cudaError_t cudaPointerGetAttributes(cudaPointerAttributes* attributes, c
 }
 
 // ---- Memory transfers & memset ------------------------------------------------------------------
+// Krater: host memory whose address HIP mistakes for registered RAM (gpu/host_alias.hpp) is copied through a pinned buffer.
+inline bool krater_reroute(const void* dst, const void* src, size_t count, cudaMemcpyKind kind) {
+    return count > 0 && (kind == hipMemcpyHostToDevice || kind == hipMemcpyDeviceToHost) &&
+           basalt::gpu::HostAlias::get().reroute(kind == hipMemcpyHostToDevice ? src : dst, count);
+}
 inline cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind) {
+    if (krater_reroute(dst, src, count, kind)) return basalt::gpu::HostAlias::get().copy(dst, src, count, kind, nullptr);
     return hipMemcpy(dst, src, count, kind);
 }
 inline cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t count, cudaMemcpyKind kind,
                                    cudaStream_t stream = nullptr) {
+    if (krater_reroute(dst, src, count, kind)) return basalt::gpu::HostAlias::get().copy(dst, src, count, kind, stream);
     return hipMemcpyAsync(dst, src, count, kind, stream);
 }
 inline cudaError_t cudaMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch,
@@ -400,6 +421,18 @@ inline constexpr __hip_saturation_t         __NV_SATFINITE = __HIP_SATFINITE;
 
 __host__ __device__ __forceinline__ __nv_fp8_storage_t __nv_cvt_float_to_fp8(float x, __hip_saturation_t sat,
                                                                              __hip_fp8_interpretation_t interp) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    // Krater: E4M3, saturating, in ten integer operations without a branch; HIP's routine for every one of the 2^32 inputs
+    //. Normal codes round half to even on the bits, the small ones by an addition whose unit is 2^-9.
+    if (sat == __HIP_SATFINITE && interp == __HIP_E4M3) {
+#pragma clang fp contract(off)   // the addition below must not take in the product `x` comes from: it is rounded once before
+        const uint32_t u = __builtin_bit_cast(uint32_t, x), a = u & 0x7FFFFFFFu;
+        const uint32_t n = ((a + 0x7FFFFu + ((a >> 20) & 1u)) >> 20) - 960u;
+        const uint32_t d = __builtin_bit_cast(uint32_t, __builtin_bit_cast(float, a) + 16384.0f) - 0x46800000u;
+        const uint32_t c = a < 0x3C800000u ? d : a > 0x7F800000u ? 0x7Fu : n < 0x7Eu ? n : 0x7Eu;
+        return (__nv_fp8_storage_t) (c | ((u >> 24) & 0x80u));
+    }
+#endif
     return __hip_cvt_float_to_fp8(x, sat, interp);
 }
 __host__ __device__ __forceinline__ __nv_fp8x2_storage_t __nv_cvt_float2_to_fp8x2(float2 x, __hip_saturation_t sat,
@@ -473,6 +506,32 @@ __device__ __forceinline__ unsigned int __vsub4(unsigned int a, unsigned int b) 
 // ROCm HIP's *_sync warp primitives require a 64-bit mask (uint64_t), whereas CUDA code passes 32-bit 0xFFFFFFFFu.
 // Promote any integer mask to uint64_t so all Wave32 kernels work unchanged.
 namespace basalt_hip_warp {
+// Krater (gfx11): HIP sends every shuffle through the LDS unit (ds_bpermute_b32).  A xor shuffle whose distance is known
+// at compile time is a DPP move inside the ALU: row_xmask within 16 lanes, permlanex16 across them.  The same values, an
+// inactive source lane reads as 0 in both.
+#if defined(BASALT_HIP_GFX11) && !defined(BASALT_HIP_BPERMUTE)
+__device__ __forceinline__ uint32_t kr_xor_dpp(uint32_t v, int m) {
+    switch (m) {
+#define KR_X(M) case M: return __builtin_amdgcn_update_dpp(0u, v, 0x160 + M, 0xf, 0xf, true);
+        KR_X(1) KR_X(2) KR_X(3) KR_X(4) KR_X(5) KR_X(6) KR_X(7) KR_X(8)
+        KR_X(9) KR_X(10) KR_X(11) KR_X(12) KR_X(13) KR_X(14) KR_X(15)
+#undef KR_X
+        case 16: return __builtin_amdgcn_permlanex16(0u, v, 0x76543210u, 0xfedcba98u, false, true);
+        default: return v;
+    }
+}
+template <typename T>
+__device__ __forceinline__ T kr_shfl_xor(T var, int laneMask, int width) {
+    if constexpr (sizeof(T) == 4 && __is_trivially_copyable(T)) {
+        if (__builtin_constant_p(laneMask) && laneMask >= 0 && laneMask <= 16 && width == 32)
+            return __builtin_bit_cast(T, kr_xor_dpp(__builtin_bit_cast(uint32_t, var), laneMask));
+    }
+    return ::__shfl_xor(var, laneMask, width);
+}
+#else
+template <typename T>
+__device__ __forceinline__ T kr_shfl_xor(T var, int laneMask, int width) { return ::__shfl_xor(var, laneMask, width); }
+#endif
 template <typename T>
 __device__ __forceinline__ T shfl_sync(uint64_t mask, T var, int srcLane, int width = 32) {
     return ::__shfl_sync(mask, var, srcLane, width);
@@ -487,7 +546,8 @@ __device__ __forceinline__ T shfl_up_sync(uint64_t mask, T var, unsigned int del
 }
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint64_t mask, T var, int laneMask, int width = 32) {
-    return ::__shfl_xor_sync(mask, var, laneMask, width);
+    if constexpr (sizeof(T) == 4) return kr_shfl_xor(var, laneMask, width);
+    else return ::__shfl_xor_sync(mask, var, laneMask, width);
 }
 __device__ __forceinline__ uint64_t ballot_sync(uint64_t mask, int predicate) {
     return ::__ballot_sync(mask, predicate);
@@ -507,7 +567,7 @@ __device__ __forceinline__ T reduce_add_sync(uint64_t mask, T value) {
     (void) mask;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        value += ::__shfl_xor(value, off, 32);
+        value += kr_shfl_xor(value, off, 32);
     }
     return value;
 }
@@ -516,7 +576,7 @@ __device__ __forceinline__ T reduce_max_sync(uint64_t mask, T value) {
     (void) mask;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        const T other = ::__shfl_xor(value, off, 32);
+        const T other = kr_shfl_xor(value, off, 32);
         value = other > value ? other : value;
     }
     return value;
@@ -526,7 +586,7 @@ __device__ __forceinline__ T reduce_min_sync(uint64_t mask, T value) {
     (void) mask;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        const T other = ::__shfl_xor(value, off, 32);
+        const T other = kr_shfl_xor(value, off, 32);
         value = other < value ? other : value;
     }
     return value;
@@ -536,7 +596,7 @@ __device__ __forceinline__ T reduce_and_sync(uint64_t mask, T value) {
     (void) mask;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        value &= ::__shfl_xor(value, off, 32);
+        value &= kr_shfl_xor(value, off, 32);
     }
     return value;
 }
@@ -545,7 +605,7 @@ __device__ __forceinline__ T reduce_or_sync(uint64_t mask, T value) {
     (void) mask;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        value |= ::__shfl_xor(value, off, 32);
+        value |= kr_shfl_xor(value, off, 32);
     }
     return value;
 }
@@ -554,7 +614,7 @@ __device__ __forceinline__ T reduce_xor_sync(uint64_t mask, T value) {
     (void) mask;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        value ^= ::__shfl_xor(value, off, 32);
+        value ^= kr_shfl_xor(value, off, 32);
     }
     return value;
 }

@@ -1,0 +1,29 @@
+# Changes from Caldera
+
+Krater is based on Caldera commit `b1a4e80`.
+
+## Optimizations
+
+- **RDNA 3 kernels:** kernels translated from CUDA are replaced by native `gfx1100` versions that use WMMA and fit the card's cache sizes. This covers attention, dense products, experts, output head and vision encoder.
+- **Fewer dispatches:** chains of small kernels are merged, because launching a kernel is expensive on Windows.
+- **Drafters:** Qwen4 uses an average of three public DFlash 2 fine-tunes. Mistral 5 Nano uses its MTP block blended with an EAGLE-3 fine-tune. Sampling keeps the target model's distribution.
+- **Mistral 5 Nano on GPU and CPU:** expert down matrices are stored by column, so columns with a zero activation (about five in six) are skipped. Prompt processing is split between CPU and GPU by measured cost, and frequently used experts stay in VRAM.
+
+## Fixes
+
+- **GPU loss on the first prompt (LiveKernelEvent 141):** registered host memory could alias device addresses in HIP on Windows. See [`host_alias.hpp`](../../include/basalt/gpu/host_alias.hpp).
+- **NaN in Qwen4 prompt chunks of 255 to 1023 tokens:** avoided with `FP4_MIN_TOKENS = 64`.
+- **Slow wake-ups while waiting for the GPU on Windows:** replaced by a custom wait.
+
+## Known issues
+
+- Performance is tuned for a single request at a time. Batching works but is not optimized.
+- Qwen4 generation is about 20 % slower when not all experts fit in VRAM. This is decided when the model loads.
+- Mistral 5 Nano at 256K context generates only 70 to 80 tok/s directly after a very long prompt, until its experts are back in VRAM.
+- Without the `.mtp` file beside its pack, Mistral 5 Nano falls back to a slower drafter without a warning.
+- The `moe_ffn_parity` test can hang the GPU. It is not registered with CTest.
+- Other model families supported by Caldera are included but untested.
+
+## Source code
+
+Most new files are named `krater_*`, `*_g11.*`, `*_mx*` or `mxfp4_*`, and changes in existing files are marked with `Krater` comments. `BASALT_KRATER_*` environment variables disable individual optimizations or print timings. They are intended for development only.

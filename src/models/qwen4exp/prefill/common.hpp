@@ -65,7 +65,10 @@ constexpr int64_t kDeepRingTokens = 16384;
 extern int g_ring_depth;
 bool fused_ring();
 // (a prompt peer's streamed share and the fused kernels' batches follow the ring's size: those keep 256)
+// Krater: laying out a short read whose experts are all in the cache (set_resident_layout): nothing is staged.
+extern bool g_resident_layout;
 inline int ring_slots(size_t T) {
+    if (g_resident_layout) return 1;
     if ((int64_t) T < stream_all_min()) return std::min(g_ring_depth, STAGE + 2 * ahead_slots(T));
     const bool deep = (int64_t) T >= kDeepRingTokens && !fused_ring();
     return std::min(g_ring_depth, deep ? kPrefillRingDeep : kPrefillRing);

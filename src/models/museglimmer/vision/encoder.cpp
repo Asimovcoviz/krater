@@ -1,6 +1,8 @@
 // src/models/museglimmer/vision/encoder.cpp - see encoder.hpp.
 #include "models/museglimmer/vision/encoder.hpp"
 
+#include "basalt/core/device_take_local.hpp"
+#include "basalt/kernels/bf16_mx.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/vision/preprocess.hpp"
@@ -10,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -109,7 +112,7 @@ struct ImageEncoder::Impl {
         r.layer[1] = take(ls.bytes);
         r.fc1w = (uint16_t*) take((uint64_t) F * W * 2);
         r.x = (float*) take((uint64_t) n * W * 4);
-        r.big1_bytes = std::max({(uint64_t) 3 * n * W * 2, (uint64_t) n * kPatchRow * 4, (uint64_t) m * E * 4,
+        r.big1_bytes = std::max({(uint64_t) 3 * ((n + 15) / 16 * 16) * W * 2, (uint64_t) n * kPatchRow * 4, (uint64_t) m * E * 4,
                                  (uint64_t) m * 4 * W * 2});
         r.big1 = take(r.big1_bytes);
         r.big2_bytes = std::max({(uint64_t) n * W * 4, (uint64_t) m * P * 4});
@@ -151,13 +154,23 @@ struct ImageEncoder::Impl {
     }
     bool open(int n, std::string& err) {
         if (base && region_patches >= n) return true;
+        if (take(n, err)) return true;
+        drop();   // the lender's memory back at once: a text prompt may come next, without images_done
+        if (lent && lender.give_back) lender.give_back();
+        lent = false;
+        return false;
+    }
+    bool take(int n, std::string& err) {
         drop();
         const uint64_t bytes = carve(nullptr, n).bytes;
         if (lender.room) {
             lent = true;
             if (!lender.room(bytes, err)) return false;
         }
-        if (cudaMalloc((void**) &base, bytes) != cudaSuccess) {
+        std::vector<void*> got;
+        bool ok = true, local = true;   // (the driver may answer with host memory: tried again, then a warning)
+        base = (uint8_t*) core::device_take_local(got, bytes, ok, local, s);
+        if (!ok) {
             cudaGetLastError();
             base = nullptr;
             err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB)";
@@ -420,22 +433,43 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         err = "the encoder's attention table";
         return false;
     }
+    // Krater: the attention on the matrix units reads tiles of 16 rows; its table is each tile's key tiles, windows' then the frame's
+    const int tiles = (n + 15) / 16;
+    bool g11 = attention_g11_here() && (size_t) tiles * 16 <= 2 * (size_t) Impl::max_blocks(m.region_patches) * sizeof(AttnBlock);
+    std::vector<int32_t> span;
+    for (size_t w = 0, i0 = 0; g11 && w < wins.size(); i0 += (size_t) wins[w++]) {
+        g11 = i0 % 16 == 0;
+        for (int t = 0; g11 && t < wins[w]; t += 16) span.push_back((int32_t) (i0 / 16)), span.push_back((int32_t) ((i0 + (size_t) wins[w] + 15) / 16));
+    }
+    for (int t = 0; g11 && t < tiles; ++t) span.push_back(0), span.push_back(tiles);
     const size_t frame = (size_t) n * 14 * 14 * 3;
     std::vector<int32_t> place((size_t) n);   // each raster patch's place in the window order
     for (int i = 0; i < n; ++i) place[(size_t) order[(size_t) i]] = i;
     ok = cuda_ok(cudaMemcpyAsync(r.order, order.data(), order.size() * 4, cudaMemcpyHostToDevice, s), "the window order", err) &&
          cuda_ok(cudaMemcpyAsync(r.at, place.data(), place.size() * 4, cudaMemcpyHostToDevice, s), "the window order", err) &&
-         cuda_ok(cudaMemcpyAsync(r.blocks, tab.data(), tab.size() * sizeof(AttnBlock), cudaMemcpyHostToDevice, s), "the blocks", err) &&
+         cuda_ok(cudaMemcpyAsync(r.blocks, g11 ? (const void*) span.data() : tab.data(), g11 ? span.size() * 4 : tab.size() * sizeof(AttnBlock),
+                                 cudaMemcpyHostToDevice, s), "the blocks", err) &&
          cuda_ok(cudaMemcpyAsync(r.rgb, a.px.data(), frame, cudaMemcpyHostToDevice, s), "the picture", err) &&
          (!b || cuda_ok(cudaMemcpyAsync(r.rgb + frame, b->px.data(), frame, cudaMemcpyHostToDevice, s), "the picture", err));
     if (!ok) return false;
 
+    static const bool clocked = std::getenv("BASALT_KRATER_VISION_TIME") != nullptr;   // measuring: ms a stage, the stream waited for
+    double tm[8] = {};
+    auto t_last = std::chrono::steady_clock::now();
+    auto tick = [&](int k) {
+        if (!clocked) return;
+        cudaStreamSynchronize(s);
+        const auto t = std::chrono::steady_clock::now();
+        tm[k] += std::chrono::duration<double, std::milli>(t - t_last).count();
+        t_last = t;
+    };
     const float one = 1.f, zero = 0.f;
     cublasSetWorkspace(m.blas, r.ws, kCublasWorkspace);
-    // Y[rows][outn] = alpha X[rows][in] . Wt[outn][in]^T
-    auto linear = [&](const void* X, const void* Wt, void* Y, int rows, int in, int outn, cudaDataType in_t, cudaDataType w_t,
-                      float alpha) {
-        return ok && blas_ok(cublasGemmEx(m.blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows, in, &alpha, Wt, w_t, in, X, in_t, in,
+    // Y[rows][outn] = X[rows][in] . Wt[outn][in]^T, X and Wt bf16
+    auto linear = [&](const void* X, const void* Wt, void* Y, int rows, int in, int outn) {
+        if (ok && g11 && kernels::bf16_mx_product((const uint16_t*) Wt, outn, in, (const uint16_t*) X, nullptr, rows, (float*) Y, outn, s))
+            return true;
+        return ok && blas_ok(cublasGemmEx(m.blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows, in, &one, Wt, CUDA_R_16BF, in, X, CUDA_R_16BF, in,
                                           &zero, Y, CUDA_R_32F, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                              "an encoder product", err);
     };
@@ -497,13 +531,22 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         launch_embed(emb, r.order, (const float*) (G0 + m.g_pos), g.grid, (const float*) (G0 + m.g_pre_w),
                      (const float*) (G0 + m.g_pre_b), r.x, n, W, gh, gw, g.eps, s);
 
+    tick(0);
     uint16_t* q = (uint16_t*) r.big1;
     uint16_t* k = q + (size_t) n * W;
     uint16_t* v = k + (size_t) n * W;
+    if (g11) {   // whole tiles; the rows after n hold no key, but no NaN either
+        k = q + (size_t) tiles * 16 * W;
+        v = k + (size_t) tiles * 16 * W;
+        if (tiles * 16 != n)
+            ok = ok && cuda_ok(cudaMemsetAsync(q, 0, (size_t) 3 * tiles * 16 * W * 2, s), "the tiles", err) &&
+                 cuda_ok(cudaStreamSynchronize(s), "the tiles", err);
+    }
     float* att = (float*) r.big2;
     for (int l = 0; ok && l < g.layers; ++l) {
         const int bi = l & 1;
         cudaStreamWaitEvent(s, m.ready[bi], 0);
+        tick(1);
         const uint8_t* L = r.layer[bi];
         auto F32 = [&](uint64_t off) { return (const float*) (L + off); };
         // attention: q, k, v a chunk of rows at a time, then the window's or frame's attention, then proj
@@ -511,26 +554,32 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
             const int rc = std::min(kChunk, n - r0);
             launch_ln_mx8(r.x + (size_t) r0 * W, F32(m.ls.ln1w), F32(m.ls.ln1b), rc, W, g.eps, r.act, s);
             mx8(L + m.ls.qkv, 3 * W, W, rc, r.cbuf);
-            launch_qkv(r.cbuf, F32(m.ls.qkv_b), r.order, r.inv, gw, r0, rc, n, H, q, k, v, s);
+            if (g11) launch_qkv_g11(r.cbuf, F32(m.ls.qkv_b), r.order, r.inv, gw, r0, rc, n, H, q, k, v, s);
+            else launch_qkv(r.cbuf, F32(m.ls.qkv_b), r.order, r.inv, gw, r0, rc, n, H, q, k, v, s);
         }
-        if (g.full[(size_t) l]) launch_attention(q, k, v, r.blocks + n_win, n_full, n, H, att, s);
+        tick(2);
+        if (g11) launch_attention_g11(q, k, v, (const int32_t*) r.blocks + (g.full[(size_t) l] ? 2 * tiles : 0), n, H, att, s);
+        else if (g.full[(size_t) l]) launch_attention(q, k, v, r.blocks + n_win, n_full, n, H, att, s);
         else launch_attention(q, k, v, r.blocks, n_win, n, H, att, s);
+        tick(g.full[(size_t) l] ? 4 : 3);
         for (int r0 = 0; r0 < n; r0 += kChunk) {
             const int rc = std::min(kChunk, n - r0);
             launch_mx8(att + (size_t) r0 * W, nullptr, false, rc, W, W, r.act, s);
             mx8(L + m.ls.out, W, W, rc, r.cbuf);
             launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.out_b), rc, W, s);
         }
+        tick(5);
         // the MLP: fc1's codes widened to BF16 once (exact), BF16 rows; GELU into MXFP8 rows for fc2
         launch_nvfp4_bf16(L + m.ls.up, F, W, r.fc1w, s);
         for (int r0 = 0; ok && r0 < n; r0 += kChunk) {
             const int rc = std::min(kChunk, n - r0);
             launch_ln_bf16(r.x + (size_t) r0 * W, F32(m.ls.ln2w), F32(m.ls.ln2b), rc, W, g.eps, r.hb, s);
-            if (!linear(r.hb, r.fc1w, r.cbuf, rc, W, F, CUDA_R_16BF, CUDA_R_16BF, m.up_scale[(size_t) l])) break;
-            launch_mx8(r.cbuf, F32(m.ls.up_b), true, rc, F, F, r.act, s);
+            if (!linear(r.hb, r.fc1w, r.cbuf, rc, W, F)) break;
+            launch_mx8(r.cbuf, F32(m.ls.up_b), true, rc, F, F, r.act, s, m.up_scale[(size_t) l]);
             mx8(L + m.ls.down, W, F, rc, r.cbuf);
             launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.down_b), rc, W, s);
         }
+        tick(6);
         cudaEventRecord(m.freed[bi], s);
         if (ok && l + 2 < g.layers) fetch(l + 2);
     }
@@ -552,17 +601,21 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         }
         float* a1 = (float*) r.big2;
         uint16_t* h1 = (uint16_t*) r.x;
-        linear(sh, G0 + m.g_fc1, a1, nm, 4 * W, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        linear(sh, G0 + m.g_fc1, a1, nm, 4 * W, P);
         if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
-        linear(h1, G0 + m.g_fc2, a1, nm, P, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        linear(h1, G0 + m.g_fc2, a1, nm, P, P);
         if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
         float* y = (float*) r.big1;
-        linear(h1, G0 + m.g_proj, y, nm, P, E, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        linear(h1, G0 + m.g_proj, y, nm, P, E);
         if (ok) launch_rms(y, nm, E, g.text_eps, s);
         out.resize((size_t) nm * E);
         ok = ok && cuda_ok(cudaMemcpyAsync(out.data(), y, out.size() * 4, cudaMemcpyDeviceToHost, s), "the rows", err);
     }
     ok = cuda_ok(cudaStreamSynchronize(s), "the encoder", err) && ok;
+    tick(7);
+    if (clocked)
+        std::fprintf(stderr, "[vision time] %d patches %d layers: embed %.0f copy %.0f qkv %.0f window %.0f full %.0f proj %.0f mlp %.0f out %.0f ms\n", n,
+                     g.layers, tm[0], tm[1], tm[2], tm[3], tm[4], tm[5], tm[6], tm[7]);
     cudaStreamSynchronize(m.cs);
     if (start) cudaEventDestroy(start);
     if (ok) ok = cuda_ok(cudaGetLastError(), "the encoder's kernels", err);

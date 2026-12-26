@@ -2,6 +2,11 @@
 //
 // One implementation per platform behind one spelling per call. The Linux half is the plain POSIX call the engine
 // made there before; the Windows half is the wide-call form of it, plus what reading a CRT descriptor needs there.
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <thread>
+#include <vector>
 #include "basalt/platform/file.hpp"
 
 #include <cerrno>
@@ -244,17 +249,77 @@ void advise_dontneed(int fd, uint64_t off, uint64_t bytes) {
     (void) fd; (void) off; (void) bytes;
 }
 
+bool load_cached() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_LOAD_CACHED");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+namespace {
+struct ReadAhead {
+    std::vector<std::thread> threads;
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> next{0};
+    void join() {
+        for (auto& t : threads) t.join();
+        threads.clear();
+    }
+    ~ReadAhead() {
+        stop.store(true);
+        join();
+    }
+};
+}  // namespace
+
+void read_ahead(const std::string& path) {
+    static ReadAhead ra;
+    if (!load_cached()) return;
+    uint64_t bytes = 0;
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (!file_size(path, bytes) || !GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys < (12ull << 30)) return;
+    bytes = std::min<uint64_t>(bytes, ms.ullAvailPhys - (4ull << 30));   // clean cache pages: the system takes them back at need
+    ra.stop.store(true);
+    ra.join();
+    ra.stop.store(false);
+    ra.next.store(0);
+    for (int i = 0; i < 8; ++i)
+        ra.threads.emplace_back([path, bytes] {
+            constexpr uint64_t kStep = 2ull << 20;
+            const HANDLE h = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return;
+            std::vector<uint8_t> buf((size_t) kStep);
+            while (!ra.stop.load()) {
+                const uint64_t at = ra.next.fetch_add(kStep);
+                if (at >= bytes) break;
+                OVERLAPPED ov{};
+                ov.Offset = (DWORD) (at & 0xFFFFFFFFull);
+                ov.OffsetHigh = (DWORD) (at >> 32);
+                DWORD got = 0;
+                if (!ReadFile(h, buf.data(), (DWORD) kStep, &got, &ov)) break;   // the loader reads what is missing itself
+            }
+            CloseHandle(h);
+        });
+}
+
+// LOCAL PATCH: opening a file unbuffered makes Windows drop the file's cached pages, read_ahead's among them, so while
+// load_cached() holds these descriptors read through the cache as well
+static DWORD unbuffered_flag() { return load_cached() ? 0 : FILE_FLAG_NO_BUFFERING; }
+
 int open_unbuffered(int fd) {
     if (fd < 0) return -1;
     const HANDLE original = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
     return overlapped_descriptor(ReOpenFile(original, GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED));
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, unbuffered_flag() | FILE_FLAG_OVERLAPPED));
 }
 
 int open_unbuffered(const std::string& path) {
     return overlapped_descriptor(CreateFileW(to_wide_path(path).c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr));
+        unbuffered_flag() | FILE_FLAG_OVERLAPPED, nullptr));
 }
 
 int open_write_utf8(const std::string& path) {
@@ -380,6 +445,9 @@ void advise_dontneed(int fd, uint64_t off, uint64_t bytes) {
     // under pressure. A `bytes` of 0 is the rest of the file, spelled the same way here.
     (void) posix_fadvise(fd, (off_t) off, (off_t) bytes, POSIX_FADV_DONTNEED);
 }
+
+bool load_cached() { return false; }
+void read_ahead(const std::string&) {}
 
 int open_unbuffered(int fd) {
     if (fd < 0) return -1;

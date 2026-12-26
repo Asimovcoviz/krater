@@ -141,6 +141,13 @@ void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const 
 /// Releases what `alloc_region` returned through `mapping_base` and `mapping_bytes`. A null is fine.
 void free_region(void* mapping_base, uint64_t mapping_bytes);
 
+/// LOCAL PATCH: the dedicated VRAM the other processes hold on the adapter `luid` names; false when the OS cannot say.
+bool other_vram_usage(uint64_t& bytes, const char* luid);
+
+/// Krater: what the OS lets this process keep on the card (DXGI's local budget) and what it holds there now. Past the
+/// budget the Windows driver answers allocations with host memory. False when the OS cannot say.
+bool local_vram_budget(uint64_t& budget, uint64_t& used, const char* luid);
+
 /// The most host memory the GPU may map page-locked before its shared-memory segment is full, when the OS limits it
 /// beneath the driver's own refusal (`why` names where the figure comes from); false when it does not, and the driver's
 /// refusal is the limit.

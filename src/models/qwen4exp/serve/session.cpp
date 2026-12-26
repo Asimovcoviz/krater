@@ -339,7 +339,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
             }
         }
         if (nd > 0) {
-            const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+            const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.6);
             basalt::kernels::CandidateDraw dr_cfg[MR];
             bool any_draw = false;
             for (int ci = 0; ci < nd; ++ci) {
@@ -358,7 +358,9 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
                     any_draw = true;
                 }
             }
+            basalt::core::KraterTime::stamp(basalt::core::KraterTime::kDraft, st);
             if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err, any_draw ? dr_cfg : nullptr)) return {Status::Error, err};
+            basalt::core::KraterTime::stamp(basalt::core::KraterTime::kDraftEnd, st);
             // --exp dflash2_batch_check: each slot drafted again alone; the drafts that differ from the batch's, logged
             static const bool check = basalt::core::exp_flag("dflash2_batch_check", 0) != 0;
             // the drafts stay in the pinned buffer for draft_end to read (the first read waits for the GPU), so the

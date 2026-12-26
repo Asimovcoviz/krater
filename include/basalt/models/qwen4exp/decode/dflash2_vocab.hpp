@@ -3,9 +3,13 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -35,6 +39,29 @@ inline int64_t dflash2_list_base(const int32_t* ids, int64_t n, int64_t n_vocab,
     return n_base;
 }
 
+/// Krater: more tokens for the list, data/draft-vocab/qwen4-dflash2-plus.txt (BASALT_KRATER_VOCAB: another file, 0: none;
+/// a text file of ids, `#` lines are comments).  The packs' lists come
+/// from English requests; what a list lacks the drafter can never propose, 13 % of the tokens in German text.
+inline void dflash2_add_list(std::vector<int32_t>& ids, int64_t n_vocab) {
+    const char* given = std::getenv("BASALT_KRATER_VOCAB");
+    std::string path = given != nullptr ? given : "";
+    if (path == "0") return;
+    if (path.empty()) {   // the engine's own, made for this vocabulary
+        if (n_vocab != 248320) return;
+        path = platform::install_root() + "/data/draft-vocab/qwen4-dflash2-plus.txt";
+    }
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream in(line);
+        for (int64_t id = 0; in >> id;)
+            if (id >= 0 && id < n_vocab) ids.push_back((int32_t) id);
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+}
+
 /// Bind's read of the draft vocabulary at `r`: its base tier (dflash2_list_base), or false with `err`.
 inline bool dflash2_read_list(const FileRange& r, int64_t n_vocab, int top_k, std::vector<int32_t>& base, std::string& err,
                               const char* tag = "dflash2") {
@@ -49,6 +76,7 @@ inline bool dflash2_read_list(const FileRange& r, int64_t n_vocab, int top_k, st
     const int64_t n_base = dflash2_list_base(ids.data(), (int64_t) ids.size(), n_vocab, top_k, why);
     if (n_base == 0) { err = std::string(tag) + ": the draft vocabulary " + why; return false; }
     ids.resize((size_t) n_base);
+    dflash2_add_list(ids, n_vocab);
     base = std::move(ids);
     return true;
 }

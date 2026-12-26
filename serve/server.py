@@ -654,6 +654,11 @@ def main() -> int:
                 if getattr(engine, "batch", 0):
                     print(tagged("slots", slots_text(engine.batch, engine.max_context, m.kv_pool) + ", others queue"),
                           flush=True)
+            # Krater: the fastest decode path needs every expert in VRAM, and a few missing ones cost about a fifth
+            held, total = engine.info.get("expert_slots"), engine.info.get("spill_total")
+            if held is not None and total and "qwen4" in str(s.model or "").lower() and int(held) < int(total):
+                print(f"[server] note: {held} of {total} experts fit in VRAM, so writing is slower. For full speed, close "
+                      "programs that use the graphics card (browser, chat apps), then load the model again.", flush=True)
             print(tagged("weights", f"loaded{f' {s.model}' if multi else ''}, ctx={engine.max_context} "
                                     f"images={'on' if s.vision else 'off'}"), flush=True)
             # with image input on, whether video works too: the encoder's own word (FFmpeg found or not), once

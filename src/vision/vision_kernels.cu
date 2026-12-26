@@ -139,6 +139,113 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
                                                     int q_begin, int q_end, float scale_log2) {
     constexpr int DS = HDP + 8;              // shared-memory row stride (halves), conflict-free
     constexpr int KS = HDP / 16, NT = HD / 8, CH = HDP / 8, OW = H * HD;
+#if defined(BASALT_HIP_GFX11)
+    // LOCAL PATCH (gfx11): the same product on whole 16 x 16 x 16 WMMA instructions, where the m16n8k16 form below fills
+    // half of each.  A warp holds 16 queries: scores are keys x queries, the output dims x queries; V is staged
+    // transposed once a stage, so its fragments load whole.
+    using v8f32 = float __attribute__((ext_vector_type(8)));
+    using v16f16 = _Float16 __attribute__((ext_vector_type(16)));
+    constexpr int VS = BK + 8;   // row stride of the transposed V: rows on different banks
+    __shared__ __align__(16) uint16_t wK[BK * DS], wV[HDP * VS];
+    const int h = blockIdx.y, q0 = q_begin + blockIdx.x * BQ, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int col = lane & 15, half = lane >> 4, qr = q0 + warp * 16 + col;
+    const uint16_t* Kh = reinterpret_cast<const uint16_t*>(K) + (size_t) h * n * HDP;
+    const uint16_t* Vh = reinterpret_cast<const uint16_t*>(V) + (size_t) h * n * HDP;
+    const uint4 zero4 = make_uint4(0, 0, 0, 0);
+    v16f16 qf[KS];
+#pragma unroll
+    for (int kk = 0; kk < KS; ++kk) {
+        uint4 x[2] = {zero4, zero4};
+        if (qr < q_end) {
+            const uint4* src = reinterpret_cast<const uint4*>(Q + ((size_t) h * n + qr) * HDP + kk * 16);
+            x[0] = src[0];
+            x[1] = src[1];
+        }
+        __builtin_memcpy(&qf[kk], x, 32);
+    }
+    v8f32 acc[KS];
+#pragma unroll
+    for (int i = 0; i < KS; ++i) acc[i] = v8f32{0, 0, 0, 0, 0, 0, 0, 0};
+    float mx = -INFINITY, sum = 0.f;
+    for (int k0 = 0; k0 < n; k0 += BK) {
+        __syncthreads();
+        for (int i = tid; i < BK * CH; i += 128) {
+            const int r = i / CH, c = i % CH;
+            const bool ok = k0 + r < n;
+            *reinterpret_cast<uint4*>(&wK[r * DS + c * 8]) = ok ? *reinterpret_cast<const uint4*>(Kh + (size_t) (k0 + r) * HDP + c * 8) : zero4;
+            const uint4 v = ok ? *reinterpret_cast<const uint4*>(Vh + (size_t) (k0 + r) * HDP + c * 8) : zero4;
+            const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) wV[(c * 8 + j) * VS + r] = (uint16_t) (w[j >> 1] >> (16 * (j & 1)));
+        }
+        __syncthreads();
+        v8f32 sc[BK / 16];
+        float m = -INFINITY;
+#pragma unroll
+        for (int t = 0; t < BK / 16; ++t) {
+            sc[t] = v8f32{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int kk = 0; kk < KS; ++kk) {
+                v16f16 kf;
+                const uint4* src = reinterpret_cast<const uint4*>(&wK[(t * 16 + col) * DS + kk * 16]);
+                const uint4 x[2] = {src[0], src[1]};
+                __builtin_memcpy(&kf, x, 32);
+                sc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, qf[kk], sc[t]);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                sc[t][i] = k0 + t * 16 + half + 2 * i < n ? sc[t][i] * scale_log2 : -INFINITY;
+                m = fmaxf(m, sc[t][i]);
+            }
+        }
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 16));
+        const float mn = fmaxf(mx, m), al = exp2f(mx - mn);
+        mx = mn;
+        float ts = 0.f;
+        v16f16 pf[BK / 16];
+#pragma unroll
+        for (int t = 0; t < BK / 16; ++t) {
+            uint16_t p[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float e = exp2f(sc[t][i] - mn);
+                ts += e;
+                p[i] = __half_as_ushort(__float2half_rn(e));
+            }
+            uint32_t mine[4], other[4], both[8];
+            __builtin_memcpy(mine, p, 16);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                other[j] = __shfl_xor_sync(0xffffffffu, mine[j], 16);
+                const uint32_t ev = half ? other[j] : mine[j], od = half ? mine[j] : other[j];
+                both[2 * j] = (ev & 0xFFFFu) | (od << 16);
+                both[2 * j + 1] = (ev >> 16) | (od & 0xFFFF0000u);
+            }
+            __builtin_memcpy(&pf[t], both, 32);
+        }
+        sum = sum * al + ts;
+#pragma unroll
+        for (int dt = 0; dt < KS; ++dt) {
+            acc[dt] *= al;
+#pragma unroll
+            for (int t = 0; t < BK / 16; ++t) {
+                v16f16 vf;
+                const uint4* src = reinterpret_cast<const uint4*>(&wV[(dt * 16 + col) * VS + t * 16]);
+                const uint4 x[2] = {src[0], src[1]};
+                __builtin_memcpy(&vf, x, 32);
+                acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf[t], acc[dt]);
+            }
+        }
+    }
+    const float inv = 1.0f / (sum + __shfl_xor_sync(0xffffffffu, sum, 16));
+    if (qr < q_end)
+#pragma unroll
+        for (int dt = 0; dt < KS; ++dt)
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                if (const int d = dt * 16 + half + 2 * i; d < HD)
+                    O[(size_t) (qr - q_begin) * OW + h * HD + d] = __float2bfloat16_rn(acc[dt][i] * inv);
+#else
     __shared__ __align__(16) __half sQ[BQ * DS], sK[BK * DS], sV[BK * DS];
     const int h = blockIdx.y, q0 = q_begin + blockIdx.x * BQ, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int gq = lane >> 2, tg = lane & 3;
@@ -254,6 +361,7 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
         if (ra < q_end) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (ra - q_begin) * OW + col]) = __floats2bfloat162_rn(o[dt][0] * i0, o[dt][1] * i0);
         if (rb < q_end) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (rb - q_begin) * OW + col]) = __floats2bfloat162_rn(o[dt][2] * i1, o[dt][3] * i1);
     }
+#endif
 }
 
 __global__ void bias_residual_k(float* x, const float* g, const float* bias, size_t total, int cols) {

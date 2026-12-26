@@ -1,8 +1,10 @@
 // src/models/museglimmer/session_forward.cpp - a Muse Glimmer session's forward: a call's staging, the window's graph, the
 // layers' body and the draw.
 #include "models/museglimmer/session_internal.hpp"
+#include "models/museglimmer/stage_clock.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/krater_time.hpp"
 #include "basalt/kernels/elementwise.hpp"
 
 namespace basalt::models::museglimmer {
@@ -19,8 +21,8 @@ int64_t Session::full_keys_of(int64_t last) {
 // A call's tokens and positions to the card (pos0.., or every row's own in `positions`); returns the global layers'
 // launch bound.
 int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions) {
-    const int slot = (int) (stage_n_++ % kStage);
-    core::window_sync::host_sync(stage_ev_[slot]);
+    const int slot = (int) (stage_n_ % kStage);
+    if (stage_n_++ >= kStage) (void) polled(stage_read_[slot]);   // the slot's last copy (without a mark the whole stream)
     const int R = x_->R;
     int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
     int64_t last = 0;
@@ -29,8 +31,8 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
         io[R + i] = positions ? positions[i] : (int32_t) (pos0 + i);
         last = std::max<int64_t>(last, io[R + i]);
     }
-    cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, stream_);
-    cudaEventRecord(stage_ev_[slot], stream_);
+    core::small_copy({{x_->io, io, (size_t) 2 * R * 4}}, stream_);
+    stage_read_[slot].mark(stream_, false);
     staged_h_ = io;
     return full_keys_of(last);
 }
@@ -39,7 +41,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
                       bool tree) {
     const int64_t keys = stage(tokens, rows, pos0, positions);
     if (tree)
-        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
+        core::small_copy({{x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4}}, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
     auto it = graphs_.find(key);
@@ -121,15 +123,19 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
     bk::PdlScope pdl(true, true);
+    stage_time(nullptr, stream_);
     const Mat& em = m_.embedding();
     embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+    stage_time("a embedding", stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
     product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    stage_time("k head", stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+    stage_time("l softcap", stream_);
 }
 
 // the keys a decode row's attention finds in L2 (attn_prep's warm_keys): every window layer's, the latest of a global
@@ -145,6 +151,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         const LayerShape& s = w.sh;
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        stage_time("b qgkv", st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         p.pos = pos;
@@ -156,6 +163,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.tree = tree ? x.tree : nullptr;
         p.warm_keys = kWarmKeys;
         attn_prep(p, rows, st);
+        stage_time("c prep", st);
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
@@ -171,10 +179,13 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             a.stq_T = rows;
         }
         attn_rows(a, qd, rows, st);
+        stage_time(s.window > 0 ? "d attn window" : "e attn global", st);
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
+        stage_time("f o", st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
+        stage_time("g add_norm", st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
         if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
@@ -193,9 +204,11 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             c.epi = wg::Epilogue::SwiGLU;
             c.act_out = x.act_h;
             wg::gemm(c, x.act, rows, x.ws, st);
+            stage_time("h gate+up", st);
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
+        stage_time("i down", st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
@@ -204,6 +217,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
         ffn_end(fe, rows, E, st);
+        stage_time("j ffn_end", st);
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
@@ -238,7 +252,8 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     sampling_ = sp;
     sp.row_offsets = offsets;
     bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
-    if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+    stage_time("m draw", st);
+    if (core::small_copy({{pick_h_, pick_, (size_t) rows * 4}}, st) != cudaSuccess) {
         err = "the pick failed";
         return nullptr;
     }

@@ -2,6 +2,8 @@
 // calls on a window's rows.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/krater_time.hpp"
+
 namespace basalt::models::museglimmer {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
@@ -10,6 +12,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (model::Result t; tree_window(r, t)) return t;
+    if (ds_) ds_->penalties = r.history_len > 0;
     std::string err;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
@@ -23,7 +26,9 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         head_rows_ = head;
         if (!want) continue;
         const int32_t* p = draw(r, t0, head, err, stream_);
-        if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the pick failed"};
+        if (p) wait_.mark(stream_);
+        if (!p || polled(wait_) != cudaSuccess) return {model::Status::Error, "museglimmer: the pick failed"};
+        core::KraterTime::get().window_end("basalt museglimmer", stream_, 20);
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
@@ -77,10 +82,12 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     }
     head_rows_ = N;
     const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
-    if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
+    if (p) wait_.mark(stream_);
+    if (!p || polled(wait_) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;
     }
+    core::KraterTime::get().window_end("basalt museglimmer", stream_, 100);
     // the kept path: path[k] the node at depth k, out[k] the pick after it
     TreeCompact tc;
     int32_t out[kTreeNodes];
@@ -108,16 +115,17 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         float* dacc = x_->draft.dacc;
         for (int k = 1; k < L; ++k)
             if (tc.path[k] != k) {
-                cudaMemcpyAsync(dacc + (size_t) k * E, dacc + (size_t) tc.path[k] * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
-                cudaMemcpyAsync(logits_ + (size_t) k * V, logits_ + (size_t) tc.path[k] * V, (size_t) V * 4, cudaMemcpyDeviceToDevice,
-                                stream_);
+                core::small_copy({{dacc + (size_t) k * E, dacc + (size_t) tc.path[k] * E, (size_t) E * 4},
+                                  {logits_ + (size_t) k * V, logits_ + (size_t) tc.path[k] * V, (size_t) V * 4}}, stream_);
             }
     }
+    head_rows_ = L;
     draft_commit(x_->draft.dacc, L, r.pos, stream_);
     std::copy(out, out + L, r.row_tokens);
     *r.tree_accepted = L - 1;
     if (r.next_token) *r.next_token = out[L - 1];
-    if (r.logits && core::device_copy(r.logits, logits_ + (size_t) (L - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+    if (r.logits && (cudaStreamSynchronize(stream_) != cudaSuccess ||   // (after the rows' move: the copy runs on another stream)
+                     core::device_copy(r.logits, logits_ + (size_t) (L - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost) != cudaSuccess)) {
         res = {model::Status::Error, "museglimmer: copying the logits failed"};
         return true;
     }
@@ -221,7 +229,8 @@ model::Result Session::set_low_memory(bool, int64_t&) {
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: no logits for that row"};
-    if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (cudaStreamSynchronize(stream_) != cudaSuccess ||   // (a tree window's rows may still be moving)
+        core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "museglimmer: copying the logits failed"};
     return {};
 }

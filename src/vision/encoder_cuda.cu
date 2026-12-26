@@ -1,4 +1,5 @@
 // src/vision/encoder_cuda.cu - see basalt/vision/encoder_cuda.hpp.
+#include "basalt/log.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -246,7 +248,10 @@ struct CudaEncoder::Impl {
         CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &blas_ws_bytes, sizeof blas_ws_bytes));
         cublasLtMatmulHeuristicResult_t res{};
         int got = 0;
+        const auto h0 = std::chrono::steady_clock::now();
         CB(cublasLtMatmulAlgoGetHeuristic(blas, op, a, b, c, c, pref, 1, &res, &got));
+        if (const double ds = std::chrono::duration<double>(std::chrono::steady_clock::now() - h0).count(); ds > 0.05)
+            basalt::log::info("basalt vision", "product library: lookup %d x %d x %d type %d took %.2f s", M, N, K, (int) dt, ds);
         if (got == 0 || res.state != CUBLAS_STATUS_SUCCESS) {
             cublasLtMatmulPreferenceDestroy(pref);
             cublasLtMatrixLayoutDestroy(c);
@@ -256,7 +261,10 @@ struct CudaEncoder::Impl {
             fail("hipblasLtMatmulAlgoGetHeuristic found no algo");
             return false;
         }
+        const auto m0 = std::chrono::steady_clock::now();
         const cublasStatus_t st = cublasLtMatmul(blas, op, &one, W, a, X, b, &zero, Y, c, Y, c, &res.algo, blas_ws, blas_ws_bytes, stream);
+        if (const double ds = std::chrono::duration<double>(std::chrono::steady_clock::now() - m0).count(); ds > 0.05)
+            basalt::log::info("basalt vision", "product library: first launch %d x %d x %d took %.2f s", M, N, K, ds);
         cublasLtMatmulPreferenceDestroy(pref);
         cublasLtMatrixLayoutDestroy(c);
         cublasLtMatrixLayoutDestroy(b);

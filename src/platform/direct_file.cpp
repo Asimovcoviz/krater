@@ -206,7 +206,7 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     // a file mapped elsewhere: while a file has a mapped view or cached reads, NTFS completes its unbuffered reads one
     // at a time, and its cached reads still run side by side.
     // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
-    const DWORD buffering = mapped_elsewhere ? 0 : FILE_FLAG_NO_BUFFERING;
+    const DWORD buffering = mapped_elsewhere || load_cached() ? 0 : FILE_FLAG_NO_BUFFERING;   // LOCAL PATCH: see read_ahead
     impl_->no_buffering = buffering != 0;
     impl_->file = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               buffering | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);

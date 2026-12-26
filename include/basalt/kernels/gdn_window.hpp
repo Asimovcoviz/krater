@@ -60,6 +60,8 @@ struct DecRecArgs {
     bool early_trigger = true;   // let the next kernel launch once the constants are loaded
     GdnGate gate_act = GdnGate::Sigmoid;
     const int32_t* tree_parent = nullptr;   // optional [n_tok] parent index per node (-1 for root) for tree verify
+    const void* next_w = nullptr;   // KRATER: the next launch's weights, their first next_bytes pulled into the L2 (krater_prefetch.cuh)
+    size_t next_bytes = 0;
 };
 /// The block widths dec_gdn_rec is built for.
 bool dec_gdn_rec_supported(int n_embd);

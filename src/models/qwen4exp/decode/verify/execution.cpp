@@ -103,6 +103,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 // The window's staging and launch, and the flags that need no host service.
 bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
     using namespace basalt::kernels;
+    decode_events().host(14);
     if (!commit_flush(err)) return false;
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
@@ -116,10 +117,12 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (!refresh_ar(err) || !capture(T, err) || !capture_commit(err)) return false;
     DecodeGaps& gm = decode_gaps();
     gm.mark(11);
+    decode_events().host(8);
     const Clock::time_point t0 = Clock::now();
     decode_events().record(DecodeEvents::kRunEntry, cs_, 1);
     if (!staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
+    decode_events().host(9);
     const bool ple_on = ss.ple.ready() && ple_stage();
     static const bool ple_check = basalt::core::exp_flag("ple_dev", 0) == 2;   // both gathers, compared at the end
     const bool do_ple = ple_on && (ple_dev_ == nullptr || ple_check);   // the host's gather
@@ -140,6 +143,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     gm.mark(12);
+    decode_events().host(10);
     const bool tail = tail_on();   // the graph launched below runs the device-planned tail
     gs_split_ = tail && gs_mixl_ != nullptr;
     if (gs_split_ && !gs_live_ && !gs_move(true, err)) return false;
@@ -151,7 +155,25 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     const Clock::time_point tl = Clock::now();
     DecodeEvents& dev = decode_events();
     dev.stamp(5);
-    if (next_ == nullptr && dev.on) { dev.next_window(); dev.record(DecodeEvents::kVerifyPre, cs_); }
+    dev.host(4);
+    if (next_ == nullptr && dev.on) {
+        if (dev.window >= 250) {
+            std::string h = " | host ms/window: ";
+            static const char* nm[16] = {"verify done>draft", "draft launch", "commit launch", "draft wait", "dm_begin", "after graph", "verify wait", "server between", "refresh+capture", "stage inputs", "ple rows+prefetch", "launch prep", "ple gather", "graph launch", "solo_window prep", ""};
+            for (int i = 0; i < 16; ++i) {
+                auto& q = dev.hv[i];
+                if (q.empty()) continue;
+                std::sort(q.begin(), q.end());
+                h += std::string(nm[i]) + " " + std::to_string(q[q.size() / 2]).substr(0, 5) + "/" + std::to_string(dev.hsum[i] / (double) dev.window).substr(0, 5) + "/p95 " + std::to_string(q[q.size() * 95 / 100]).substr(0, 5) + "; ";
+                q.clear();
+            }
+            for (double& x : dev.hsum) x = 0;
+            basalt::log::raw("%s%s\n", dev.report().c_str(), h.c_str());
+            dev.hlast = 0;
+        }   // LOCAL PATCH: --exp host_ev=1 had no reader here
+        dev.next_window();
+        dev.record(DecodeEvents::kVerifyPre, cs_);
+    }
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     // an async commit still running: the window's first node waits for it once the commit's begin kernel has run (the
     // device then knows the epoch); if that does not happen within moments, the window follows the commit on the device
@@ -174,6 +196,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     const bool sampled = phase_t > 0.0f && (!sampling_.greedy || phase_.active());
     const bool biased = sampling_.logit_bias != nullptr;
     const bool early_sample = le_ >= g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr || biased);
+    const bool argmax = !early_sample && le_ >= g.n_layers && argmax_after_graph();   // (else the graph's own)
     const bool probe = draft_probe_ && head_sampling_ && sampled && T > 1 && le_ >= g.n_layers;
     top_valid_ = head_sampling_ && sampled && le_ >= g.n_layers &&
                  sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
@@ -196,6 +219,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (hip_launch_thr_.joinable()) hip_launch_thr_.join();
     hip_launch_err_.store(0, std::memory_order_relaxed);
     hip_launch_done_.store(true, std::memory_order_release);
+    decode_events().host(11);
     const cudaGraphExec_t g_ex = ar_off_ ? exec_nr_[T] : exec_[T];
     cudaError_t le = cudaSuccess;
     const bool hip_async_launch = !ar_on();
@@ -213,7 +237,10 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
             ms_host += ms_since(tp);
         }
         ar_handoff();
+        decode_events().host(12);
+        if (next_ == nullptr) { KraterTime::rows = T; KraterTime::stamp(KraterTime::kWindow, cs_); KraterTime::host(3); }
         le = cudaGraphLaunch(g_ex, cs_);
+        decode_events().host(13);
     } else {
         // Run post-graph stream operations on the same thread right after hipGraphLaunch
         // so kVerifyPost / early_sample / cudaStreamQuery / taps_hook_ never race on cs_
@@ -229,7 +256,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         const int g_dev = device_;
         const bool rec_post = (next_ == nullptr);
         const int n_vocab_i = (int) n_vocab_;
-        hip_launch_thr_ = std::thread([this, g_ex, g_cs, g_dev, rec_post, early_sample, probe, T, n_vocab_i,
+        hip_launch_thr_ = std::thread([this, g_ex, g_cs, g_dev, rec_post, early_sample, argmax, probe, T, n_vocab_i,
                                        sp_early, taps_fn = std::move(taps_fn)]() mutable {
             (void) cudaSetDevice(g_dev);
             const cudaError_t e = cudaGraphLaunch(g_ex, g_cs);
@@ -240,6 +267,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 if (early_sample) {
                     sample_tokens_probe(head_logits_, T, n_vocab_i, hist_d_, hist_len_, sp_early, m_out_,
                                         probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, g_cs);
+                } else if (argmax) {
+                    sample_tokens(head_logits_, T, n_vocab_i, nullptr, 0, greedy_params(), m_out_, g_cs);
                 }
                 (void) cudaStreamQuery(g_cs);
                 if (taps_fn) taps_fn();
@@ -254,6 +283,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
     if (!hip_async_launch && next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
     ms_launch += ms_since(tl);
+    dev.host(5);
     if (le != cudaSuccess) {
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         err = std::string("verify: launch: ") + cudaGetErrorString(le);
@@ -264,8 +294,14 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (early_sample) {
             sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp_early, m_out_,
                                 probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
+            if (prof_on_) basalt::kernels::gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 7), cs_);
+        } else if (argmax) {
+            sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, greedy_params(), m_out_, cs_);
         }
+        if (next_ == nullptr) KraterTime::stamp(KraterTime::kWindowEnd, cs_);
+        kr_window_.mark(cs_);
         (void) cudaStreamQuery(cs_);
+        KraterTime::host(4);
         if (taps_hook_) {
             const std::function<void()> f = std::move(taps_hook_);
             taps_hook_ = nullptr;
@@ -487,7 +523,9 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
     // outlives the process - which could leave the GPU in a lost state.  The wait itself stays a blocking sync: polling
     // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    const cudaError_t se = kr_window_.wait(cs_);   // Krater: polled when marked (BASALT_KRATER_SPIN), else the blocking sync
+    KraterTime::host(0);
+    decode_events().host(6);
     gm.mark(-1);
     const bool dm_ok = dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;

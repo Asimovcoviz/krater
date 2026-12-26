@@ -3,8 +3,10 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -32,6 +34,22 @@ inline bool mapped(size_t bytes, void** h, void** d) {
     if (cudaHostAlloc(h, bytes, flags) != cudaSuccess) return false;   // multi-GPU: portable only with a peer - the peer card writes its rows into them
     std::memset(*h, 0, bytes);
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+}
+
+/// Krater (on; BASALT_KRATER_ARGMAX=1: as recorded before): a solo window's graph ends at the logits, see record_head.
+inline bool argmax_after_graph() {
+#if defined(BASALT_BACKEND_HIP)
+    static const bool on = [] { const char* v = std::getenv("BASALT_KRATER_ARGMAX"); return v == nullptr || std::atoi(v) == 0; }();
+    return on;
+#else
+    return false;
+#endif
+}
+inline basalt::kernels::SamplerParams greedy_params() {
+    basalt::kernels::SamplerParams sp;
+    sp.greedy = true;
+    sp.temperature = 0.0f;
+    return sp;
 }
 
 inline basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g) {

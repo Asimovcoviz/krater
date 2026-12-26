@@ -7,17 +7,22 @@
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/mxfp4_col.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "bench_mma_peak.hpp"
+#include "cold_start.hpp"
 #include "conv_prompt_parity.hpp"
 #include "decode_bench.hpp"
+#include "down_col_parity.hpp"
 #include "kernel_test.hpp"
 #include "latent_parity.hpp"
 #include "scan_parity.hpp"
 #include "moe_ring_parity.hpp"
 #include "prompt_prefill_bench.hpp"
 
+#include <chrono>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -43,6 +48,8 @@ void expect(bool ok, const char* what) {
         ++g_fail;
     }
 }
+
+bool g_step_bench = false;   // --step
 
 // ---- 1. the wide residual and the glue -------------------------------------------------------------------------------
 void test_residual() {
@@ -112,6 +119,22 @@ void test_residual() {
     const auto o_one = host(d_o1, W);
     expect(std::equal(o_one.begin(), o_one.end(), a0.begin() + (size_t) 3 * W), "stream_step: a row alone is bitwise the call");
     const double us = time_us([&] { stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, 4, W, nullptr); }, 200);
+    if (g_step_bench) {   // 1 to 4 rows as a window's launches follow each other, the clocks up
+        cudaStream_t ws;
+        cudaStreamCreateWithFlags(&ws, cudaStreamNonBlocking);
+        for (int rows = 1; rows <= 4; ++rows) {
+            const auto go = [&](int n) {
+                for (int i = 0; i < n; ++i) stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, rows, W, ws);
+                cudaStreamSynchronize(ws);
+            };
+            go(4000);
+            const auto t0 = std::chrono::steady_clock::now();
+            go(4000);
+            std::printf("bench stream_step chained, %d rows: %.2f us\n", rows,
+                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 4000);
+        }
+        cudaStreamDestroy(ws);
+    }
     const size_t bytes = (4 * W * (2 * kStreams + 4) + 2 * W + 4 * kStreams) * sizeof(float) + (4 * W / 32) * 36;
     std::printf("bench stream_step write + 2 reads + q8_1, 4 rows: %.2f us %.1f GB/s\n", us, bytes / (us * 1000));
 
@@ -415,7 +438,23 @@ void test_gdp() {
     basalt::kernels::native_quantize_q8_1(d_y, d_gqr, H * kGdpV, R, qs);
     cudaStreamSynchronize(qs);
     cudaStreamDestroy(qs);
-    expect(host(d_gq, gq) == host(d_gqr, gq), "gdp_gate_norm: q8_1 codes are native_quantize_q8_1's bits");
+    {   // gfx1100: the two compiled files may round one tie differently, so a code may be one step off, in at most 1 of 10,000 bytes
+        const auto qa = host(d_gq, gq), qb = host(d_gqr, gq);
+        size_t diff = 0, scales = 0, sums = 0;
+        int ulp = 0;
+        int worst = 0;
+        for (size_t i = 0; i < gq; ++i)
+            if (i % 36 < 4) {   // a block's scale and sum, two FP16: the scale the same bits, the sum to one unit in its last place
+                if (i % 36 != 0) continue;
+                uint16_t a[2], b[2];
+                std::memcpy(a, &qa[i], 4), std::memcpy(b, &qb[i], 4);
+                scales += a[0] != b[0], sums += a[1] != b[1];
+                ulp = std::max(ulp, std::abs((int) a[1] - (int) b[1]));
+            }
+            else if (qa[i] != qb[i]) ++diff, worst = std::max(worst, std::abs((int) (int8_t) qa[i] - (int) (int8_t) qb[i]));
+        std::printf("gdp_gate_norm q8_1: %zu of %zu bytes differ, by %d at most; %zu scales, %zu sums (by %d ulp)\n", diff, gq, worst, scales, sums, ulp);
+        expect(diff * 10000 <= gq && worst <= 1 && scales == 0 && sums <= 4 && ulp <= 1, "gdp_gate_norm: q8_1 codes are native_quantize_q8_1's to one step");
+    }
     cudaFree(d_gq);
     cudaFree(d_gqr);
     std::vector<double> yref(oref.size());
@@ -829,6 +868,90 @@ void test_vision() {
 }
 
 
+// native_mxfp8_mmvq against FP64 on the Q8_1 activations, over the window's shapes; a column's bits alone and beside others;
+// and, with `bench`, its time.
+void test_mxfp8_dense(bool bench) {
+    std::mt19937 g(5);
+    cudaStream_t st;
+    cudaStreamCreate(&st);
+    const auto e4m3 = [](uint8_t c) {
+        const int e = (c >> 3) & 15, m = c & 7;
+        const double v = e == 0 ? std::ldexp((double) m, -9) : std::ldexp(1.0 + m / 8.0, e - 7);
+        return c >> 7 ? -v : v;
+    };
+    const int shapes[][2] = {{18432, 3072}, {3072, 1536}, {3072, 12288}, {3072, 4096}, {4096, 3072}, {1024, 3072}, {3072, 6144}, {96, 768}};
+    for (const auto& sh : shapes) {
+        const int N = sh[0], K = sh[1], T = 19, rb = K / 128 * 132;
+        std::vector<uint8_t> w((size_t) N * rb);
+        for (size_t i = 0; i < w.size(); ++i) {
+            if (i % 132 < 4) w[i] = (uint8_t) (g() % 50 == 0 ? 0 : 112 + g() % 12);   // the scales, some the smallest there is
+            else do w[i] = (uint8_t) g(); while ((w[i] & 0x7f) == 0x7f);
+        }
+        auto x = rnd((size_t) T * K, -3, 3, 71 + N + K);
+        uint8_t *d_w = dev(w), *d_xq = zeros<uint8_t>((size_t) T * K / 32 * 36);
+        float *d_x = dev(x), *d_y = zeros<float>((size_t) T * N), *d_one = zeros<float>((size_t) T * N);
+        basalt::kernels::native_quantize_q8_1(d_x, d_xq, K, T, st);
+        basalt::kernels::native_mxfp8_mmvq(d_w, d_xq, d_y, K, N, T, st);
+        const size_t xb = (size_t) K / 32 * 36;
+        int c0 = 0;
+        for (int n : {1, 2, 3, 5, 8}) basalt::kernels::native_mxfp8_mmvq(d_w, d_xq + c0 * xb, d_one + (size_t) c0 * N, K, N, n, st), c0 += n;
+        cudaStreamSynchronize(st);
+        const auto y = host(d_y, (size_t) T * N), one = host(d_one, (size_t) T * N);
+        const auto xq = host(d_xq, (size_t) T * xb);
+        expect(std::memcmp(y.data(), one.data(), y.size() * 4) == 0, "native_mxfp8_mmvq: a column's bits on any width");
+        double worst = 0;
+        for (int c : {0, 7, 18})
+            for (int r = 0; r < N; r += N > 4096 ? 37 : 5) {
+                double sum = 0, mag = 0;
+                for (int b = 0; b < K / 32; ++b) {
+                    const uint8_t* q = xq.data() + c * xb + (size_t) b * 36;
+                    const uint8_t* wb = w.data() + (size_t) r * rb + b / 4 * 132;
+                    uint16_t h;
+                    std::memcpy(&h, q, 2);
+                    const double d = std::ldexp((h & 0x7c00) ? 1024.0 + (h & 1023) : (double) (h & 1023), ((h & 0x7c00) ? (h >> 10 & 31) - 1 : 0) - 24);
+                    const double sc = d * std::ldexp(1.0, (int) wb[b % 4] - 127);
+                    for (int i = 0; i < 32; ++i) {
+                        const double p = sc * (int8_t) q[4 + i] * e4m3(wb[4 + b % 4 * 32 + i]);
+                        sum += p, mag += std::fabs(p);
+                    }
+                }
+                const double got = y[(size_t) c * N + r];
+                worst = std::max(worst, std::isfinite(got) ? std::fabs(got - sum) / mag : 1e9);
+            }
+        std::printf("native_mxfp8_mmvq [%d x %d]: vs FP64 %.2e of the terms' sum\n", N, K, worst);
+        expect(worst < 1e-6, "native_mxfp8_mmvq: against FP64");
+        if (N % 32 == 0) {   // the product with its squared ReLU and codes in one launch: the bits of the three
+            const size_t qb = (size_t) N / 32 * 36;
+            float* d_h = zeros<float>((size_t) T * N);
+            uint8_t *d_a = zeros<uint8_t>(T * qb), *d_b = zeros<uint8_t>(T * qb);
+            for (int n : {1, 2, 3, 4, T}) {
+                if (n > T) continue;
+                basalt::kernels::native_mxfp8_mmvq(d_w, d_xq, d_h, K, N, n, st);
+                relu2_q8_1(d_h, d_h, d_a, (int64_t) n * N, 16.f, st);
+                const bool ran = basalt::kernels::native_mxfp8_mmvq_relu2_q8(d_w, d_xq, d_b, K, N, n, 16.f, st);
+                cudaStreamSynchronize(st);
+                expect(!ran || host(d_a, n * qb) == host(d_b, n * qb), "native_mxfp8_mmvq_relu2_q8: the three launches' bits");
+                if (ran && n <= 4) {
+                    const double three = time_us([&] {
+                        basalt::kernels::native_mxfp8_mmvq(d_w, d_xq, d_h, K, N, n, st);
+                        relu2_q8_1(d_h, d_h, d_a, (int64_t) n * N, 16.f, st);
+                    }, 50);
+                    const double one_us = time_us([&] { basalt::kernels::native_mxfp8_mmvq_relu2_q8(d_w, d_xq, d_b, K, N, n, 16.f, st); }, 50);
+                    std::printf("bench up + relu2 + codes [%d x %d] %d columns: %.1f us apart, %.1f us in one launch\n", N, K, n, three, one_us);
+                }
+            }
+            for (void* p : {(void*) d_h, (void*) d_a, (void*) d_b}) cudaFree(p);
+        }
+        if (bench) {
+            for (int n : {1, 3, 6}) {
+                const double us = time_us([&] { basalt::kernels::native_mxfp8_mmvq(d_w, d_xq, d_y, K, N, n, st); }, 20);
+                std::printf("bench native_mxfp8_mmvq [%d x %d] %d columns: %.1f us, %.0f GB/s\n", N, K, n, us, (double) w.size() / us / 1000);
+            }
+        }
+        for (void* p : {(void*) d_w, (void*) d_xq, (void*) d_x, (void*) d_y, (void*) d_one}) cudaFree(p);
+    }
+}
+
 // The head's 2-bit screen (mx_screen_top1) and its exact rows (native_mxfp8_mmvq_rows) against the full MXFP8 head.
 void test_head_screen() {
     constexpr int K = 3072, N = 32768, kBlk = 132;
@@ -902,6 +1025,26 @@ void test_head_screen() {
     std::printf("head screen: %d/%d picks the full head's, log prob within %.2e; listed rows %s\n", found, trials, worst_lp,
                 rows_same ? "the bits of the head" : "DIFFER");
     expect(rows_same, "native_mxfp8_mmvq_rows: the bits of native_mxfp8_mmvq");
+    {   // three columns, each its own list and count
+        constexpr int C = 3, cap = 64;
+        auto x = rnd((size_t) C * K, -3, 3, 4711);
+        float *d_x = dev(x), *d_all = zeros<float>((size_t) C * N), *d_sel = zeros<float>((size_t) C * cap);
+        uint8_t* d_q = zeros<uint8_t>((size_t) C * K / 32 * 36);
+        std::vector<int> list((size_t) C * cap), cnt = {40, 7, 64};
+        for (int& v : list) v = (int) (g() % N);
+        int *d_l = dev(list), *d_c = dev(cnt);
+        basalt::kernels::native_quantize_q8_1(d_x, d_q, K, C, st);
+        basalt::kernels::native_mxfp8_mmvq(d_head, d_q, d_all, K, N, C, st);
+        basalt::kernels::native_mxfp8_mmvq_rows(d_head, d_q, K, d_l, d_c, cap, C, d_sel, st);
+        cudaStreamSynchronize(st);
+        const auto all = host(d_all, (size_t) C * N), sel = host(d_sel, (size_t) C * cap);
+        bool same = true;
+        for (int col = 0; col < C; ++col)
+            for (int i = 0; i < cnt[(size_t) col]; ++i)
+                same &= std::memcmp(&sel[(size_t) col * cap + i], &all[(size_t) col * N + list[(size_t) col * cap + i]], 4) == 0;
+        expect(same, "native_mxfp8_mmvq_rows: three columns with their own lists");
+        for (void* q : {(void*) d_x, (void*) d_all, (void*) d_sel, (void*) d_q, (void*) d_l, (void*) d_c}) cudaFree(q);
+    }
     {   // rows rewritten in place and repacked: the copy a whole pack of the new head makes
         std::vector<uint8_t> h2(head.rbegin(), head.rend());   // another head of the same size
         const int64_t rb = K / 128 * kBlk, row0 = 1000, n = 37;
@@ -928,6 +1071,181 @@ void test_head_screen() {
 
 }  // namespace
 
+// Krater: moe_plan over 512 experts, a third of them on the card, against a plain grouping
+void test_plan_512() {
+    const int NE = 512, K = 10;
+    std::mt19937 rng(7);
+    std::vector<unsigned long long> blobs((size_t) NE);
+    for (int e = 0; e < NE; ++e) blobs[(size_t) e] = rng() % 3 == 0 ? 0x1000ull + (unsigned long long) e * 256 : 0;
+    unsigned long long *db, *ptr;
+    int32_t *ids, *start, *ng, *dst, *tok;
+    const int P = 24 * K;
+    cudaMalloc(&db, NE * 8), cudaMalloc(&ptr, P * 8), cudaMalloc(&ids, P * 4), cudaMalloc(&start, (P + 2) * 4), cudaMalloc(&ng, 4);
+    cudaMalloc(&dst, P * 4), cudaMalloc(&tok, P * 4);
+    cudaMemcpy(db, blobs.data(), NE * 8, cudaMemcpyHostToDevice);
+    bool ok = true;
+    for (const int rows : {1, 4, 8, 24})
+        for (int round = 0; round < 8; ++round) {
+            const int n = rows * K;
+            std::vector<int32_t> id((size_t) n);
+            for (int i = 0; i < n; ++i) id[(size_t) i] = (int32_t) (round & 1 ? rng() % NE : 480 + rng() % 32);   // spread, or crowded at the end
+            cudaMemcpy(ids, id.data(), (size_t) n * 4, cudaMemcpyHostToDevice);
+            basalt::kernels::moe_plan(ids, rows, K, NE, db, ptr, start, ng, dst, tok, nullptr);
+            std::vector<unsigned long long> wp, gp((size_t) P);
+            std::vector<int32_t> ws, wd, gs((size_t) P + 2), gd((size_t) P), gt((size_t) P);
+            for (int e = 0; e < NE; ++e) {
+                if (!blobs[(size_t) e]) continue;
+                const size_t at = wd.size();
+                for (int i = 0; i < n; ++i)
+                    if (id[(size_t) i] == e) wd.push_back(i);
+                if (wd.size() > at) wp.push_back(blobs[(size_t) e]), ws.push_back((int32_t) at);
+            }
+            int32_t g = -1;
+            cudaMemcpy(&g, ng, 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(gp.data(), ptr, P * 8, cudaMemcpyDeviceToHost), cudaMemcpy(gs.data(), start, (P + 2) * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(gd.data(), dst, P * 4, cudaMemcpyDeviceToHost), cudaMemcpy(gt.data(), tok, P * 4, cudaMemcpyDeviceToHost);
+            ok = ok && g == (int32_t) wp.size() && std::equal(wp.begin(), wp.end(), gp.begin()) && std::equal(ws.begin(), ws.end(), gs.begin()) &&
+                 gs[wp.size()] == (int32_t) wd.size() && std::equal(wd.begin(), wd.end(), gd.begin());
+            for (size_t i = 0; ok && i < wd.size(); ++i) ok = gt[i] == wd[i] / K;
+        }
+    expect(ok, "moe_plan over 512 experts groups as the plain reference");
+    for (void* q : {(void*) db, (void*) ptr, (void*) ids, (void*) start, (void*) ng, (void*) dst, (void*) tok}) cudaFree(q);
+}
+
+// Krater: the prompt's expert products on the matrix units against the scalar kernel, tiles of every fill, then their time at
+// a 512-row chunk. The scalar kernel gets few pairs only: a long launch holds the desktop's card.
+void test_moe_products() {
+    namespace mx = basalt::prefill::mxfp8;
+    const int NB = 16, H = 768, F = 4096;
+    const size_t blob = (size_t) F * (H / 32) * 17 + (size_t) H * (F / 32) * 17, down = (size_t) F * (H / 32) * 17;
+    std::mt19937 rng(11);
+    std::vector<uint8_t> hb(blob * NB);
+    for (size_t o = 0; o < hb.size(); o += 17) {
+        hb[o] = (uint8_t) (119 + rng() % 4);
+        for (int j = 1; j < 17; ++j) hb[o + (size_t) j] = (uint8_t) rng();
+    }
+    std::vector<void*> own;
+    auto dev = [&](size_t n, const void* from) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, n) != cudaSuccess) throw std::runtime_error("moe products: no memory");
+        own.push_back(p);
+        if (from) cudaMemcpy(p, from, n, cudaMemcpyHostToDevice);
+        else cudaMemset(p, 0, n);
+        return p;
+    };
+    auto* db = (uint8_t*) dev(hb.size(), hb.data());
+    {   // the same down matrices in the column form
+        const std::vector<uint8_t> by_rows = hb;
+        for (int e = 0; e < NB; ++e)
+            basalt::kernels::mxfp4_rows_to_cols(by_rows.data() + (size_t) e * blob + down, H, F, hb.data() + (size_t) e * blob + down);
+    }
+    auto* dc = (uint8_t*) dev(hb.size(), hb.data());
+    auto run = [&](const std::vector<int>& fill, int rows, bool check) {
+        const int NE = (int) fill.size();
+        std::vector<int32_t> bounds(1, 0), tok;
+        std::vector<unsigned long long> up, dn;
+        for (int e = 0; e < NE; ++e) {
+            for (int i = 0; i < fill[(size_t) e]; ++i) tok.push_back((int32_t) (rng() % (unsigned) rows));
+            bounds.push_back((int32_t) tok.size());
+            up.push_back((unsigned long long) (uintptr_t) (db + (size_t) (e % NB) * blob)), dn.push_back(up.back() + down);
+        }
+        const int P = (int) tok.size();
+        std::vector<int32_t> dst((size_t) P);
+        for (int i = 0; i < P; ++i) dst[(size_t) i] = i;
+        std::shuffle(dst.begin(), dst.end(), rng);
+        std::vector<float> x((size_t) rows * H);
+        for (float& v : x) v = ((float) (rng() % 20001) - 10000.f) * 3e-4f;
+        void* act = dev(mx::act_bytes(rows, H), nullptr);
+        mx::quantize_tokens((float*) dev(x.size() * 4, x.data()), rows, H, H, act, nullptr);
+        auto* b = (int32_t*) dev(bounds.size() * 4, bounds.data());
+        auto* blk = (int32_t*) dev(bounds.size() * 4, nullptr);
+        mx::plan_blocks_w4(b, NE, blk, nullptr);
+        void* h[2] = {dev(mx::act_bytes(P, F), nullptr), dev(mx::act_bytes(P, F), nullptr)};
+        float* out[2] = {(float*) dev((size_t) P * H * 4, nullptr), (float*) dev((size_t) P * H * 4, nullptr)};
+        mx::Product u;
+        u.blobs = (unsigned long long*) dev(up.size() * 8, up.data());
+        u.w_rows = F, u.w_cols = H, u.n = NE, u.act = act, u.act_rows = rows, u.bounds = b, u.blk_off = blk;
+        u.blocks = mx::max_blocks_w4(P, NE), u.ids = (int32_t*) dev((size_t) P * 4, tok.data()), u.w_mxfp4 = true;
+        u.relu2_rows = P, u.relu2_cap = 16.f;
+        mx::Product d = u;
+        d.relu2_act = nullptr, d.ids = nullptr, d.blobs = (unsigned long long*) dev(dn.size() * 8, dn.data());
+        d.w_rows = H, d.w_cols = F, d.act_rows = P, d.dst_ids = (int32_t*) dev((size_t) P * 4, dst.data()), d.ld_dst = H;
+        double ms[2][2] = {}, ms_col = 0;
+        std::vector<unsigned long long> cn;
+        for (int e = 0; e < NE; ++e) cn.push_back((unsigned long long) (uintptr_t) (dc + (size_t) (e % NB) * blob) + down);
+        auto* dcn = (unsigned long long*) dev(cn.size() * 8, cn.data());
+        auto* out_c = (float*) dev((size_t) P * H * 4, nullptr);
+        for (int s = check ? 1 : 0; s >= 0; --s) {   // the scalar kernel first; both down products read its H
+            u.scalar_check = d.scalar_check = s == 1;
+            u.relu2_act = h[s], d.act = h[check ? 1 : 0], d.dst = out[s];
+            for (int part = 0; part < 2; ++part)
+                for (int again = 0; again < (s ? 1 : 4); ++again) {
+                    cudaDeviceSynchronize();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    mx::run(part ? d : u, nullptr);
+                    if (cudaDeviceSynchronize() != cudaSuccess) throw std::runtime_error("moe products: launch failed");
+                    ms[s][part] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                }
+        }
+        {
+            mx::Product c = d;
+            c.scalar_check = false, c.w_by_cols = true, c.blobs = dcn, c.dst = out_c;
+            for (int again = 0; again < 4; ++again) {
+                cudaDeviceSynchronize();
+                const auto t0 = std::chrono::steady_clock::now();
+                mx::run(c, nullptr);
+                if (cudaDeviceSynchronize() != cudaSuccess) throw std::runtime_error("moe products: launch failed");
+                ms_col = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+            std::vector<float> a((size_t) P * H), b2((size_t) P * H);
+            cudaMemcpy(a.data(), out[0], a.size() * 4, cudaMemcpyDeviceToHost), cudaMemcpy(b2.data(), out_c, b2.size() * 4, cudaMemcpyDeviceToHost);
+            expect(std::memcmp(a.data(), b2.data(), a.size() * 4) == 0, "moe products: the column form gives the row form's bits");
+        }
+        std::printf("moe products %d pairs, %d experts: up %.2f ms, down %.2f ms, by columns %.2f ms", P, NE, ms[0][0], ms[0][1], ms_col);
+        if (check) std::printf(" (scalar %.2f and %.2f ms)", ms[1][0], ms[1][1]);
+        std::printf("\n");
+        if (check) {
+            std::vector<uint8_t> hv[2];
+            std::vector<float> ov[2];
+            for (int s = 0; s < 2; ++s) {
+                hv[s].resize(mx::act_bytes(P, F)), ov[s].resize((size_t) P * H);
+                cudaMemcpy(hv[s].data(), h[s], hv[s].size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(ov[s].data(), out[s], ov[s].size() * 4, cudaMemcpyDeviceToHost);
+            }
+            const size_t so = ((size_t) P * F + 15) & ~(size_t) 15;
+            size_t codes = 0, scales = 0, live = 0;
+            int step = 0;
+            for (size_t i = 0; i < (size_t) P * F; ++i) {
+                live += hv[1][i] != 0;
+                if (hv[0][i] != hv[1][i]) ++codes, step = std::max(step, std::abs((int) hv[0][i] - (int) hv[1][i]));
+            }
+            for (size_t i = 0; i < (size_t) P * (F / 32); ++i) scales += hv[0][so + i] != hv[1][so + i];
+            double worst = 0;
+            bool finite = true;
+            for (int r = 0; r < P; ++r) {
+                double top = 0, off = 0;
+                for (int c = 0; c < H; ++c) {
+                    const size_t i = (size_t) r * H + (size_t) c;
+                    if (!std::isfinite(ov[0][i]) || !std::isfinite(ov[1][i])) finite = false;   // std::max would drop a NaN
+                    top = std::max(top, (double) std::fabs(ov[1][i])), off = std::max(off, (double) std::fabs(ov[0][i] - ov[1][i]));
+                }
+                worst = std::max(worst, top > 0 ? off / top : off > 0 ? 1.0 : 0.0);
+            }
+            std::printf("  H: %zu of %zu codes differ (at most %d step, %zu live), %zu scales; down: %.2e of the row's largest\n", codes,
+                        (size_t) P * F, step, live, scales, worst);
+            expect(live > (size_t) P * F / 20 && codes < (size_t) P * F / 20000 && step <= 1 && scales <= 2, "moe products: the scalar kernel's H planes");
+            expect(finite && worst < 1e-5, "moe products: the scalar kernel's down rows");
+        }
+        for (size_t i = 2; i < own.size(); ++i) cudaFree(own[i]);
+        own.resize(2);
+    };
+    run({0, 1, 5, 10, 31, 32, 33, 63, 64, 65, 0, 17, 48, 7, 16, 3}, 40, true);
+    std::vector<int> fill(512);
+    for (int i = 0; i < 5120; ++i) ++fill[rng() % 512];
+    run(fill, 512, false);
+    cudaFree(own[0]), cudaFree(own[1]);
+}
+
 int main(int argc, char** argv) {
     bool do_bench = false;
     for (int i = 1; i < argc; ++i)
@@ -938,6 +1256,22 @@ int main(int argc, char** argv) {
         return 1;
     }
     try {
+        if (argc > 1 && std::strcmp(argv[1], "--cold") == 0) return basalt::models::mistral5::cold_start(argc, argv);
+        if (argc > 1 && std::strcmp(argv[1], "--step") == 0) {   // the residual step alone
+            g_step_bench = true;
+            test_residual();
+            return g_fail ? 1 : 0;
+        }
+        if (argc > 1 && std::strcmp(argv[1], "--col") == 0) {   // the column form alone
+            expect(test_down_col(true), "mxfp4_down_col gives the row form's product");
+            return g_fail ? 1 : 0;
+        }
+        if (argc > 1 && std::strcmp(argv[1], "--products") == 0) {
+            test_moe_products();
+            std::printf(g_fail ? "%d failed\n" : "products: all passed\n", g_fail);
+            return g_fail ? 1 : 0;
+        }
+        test_moe_products();
         test_residual();
         expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
@@ -946,8 +1280,11 @@ int main(int argc, char** argv) {
         test_gdp_commit();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
+        test_plan_512();
         test_topk_split();
         test_vision();
+        test_mxfp8_dense(do_bench);
+        expect(test_down_col(do_bench), "mxfp4_down_col gives the row form's product");
         test_head_screen();
         if (do_bench) {
             decode_bench_detail::run_decode_grouped_bench();

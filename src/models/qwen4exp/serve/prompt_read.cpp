@@ -1,10 +1,12 @@
 // src/models/qwen4exp/serve/prompt_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
+#include "basalt/core/krater_pp.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
 #include "slot_read.hpp"
 
+#include <cstdlib>
 #include <system_error>
 
 namespace basalt::models::qwen4exp::serve {
@@ -12,7 +14,121 @@ namespace basalt::models::qwen4exp::serve {
 namespace {
 // The ring depth of a read laid out for an idle card: deeper than any chunk needs, so the layout takes its own.
 constexpr int kFullRing = 1 << 20;
+
+// Krater: MiB that must stay free above the reserve while a read holds buffers of its own (may be negative).
+uint64_t own_floor_bytes(int64_t reserve_mib, uint64_t def) {
+    static const char* v = std::getenv("BASALT_KRATER_OWN_MB");
+    const int64_t head = v != nullptr ? std::strtoll(v, nullptr, 10) : (int64_t) (def >> 20);
+    return (uint64_t) std::max<int64_t>(0, std::max<int64_t>(0, reserve_mib) + head) << 20;
+}
+// Krater: MiB a short read may hold for good in memory of its own instead of lending cache slots, whose refill over the
+// link costs 10 to 20 ms a read (0: always lend).  Kept small: past the VRAM that is really free Windows pages.
+uint64_t own_small_bytes() {
+    static const char* v = std::getenv("BASALT_KRATER_OWN_SMALL");
+    return (uint64_t) std::max<int64_t>(0, v != nullptr ? std::strtoll(v, nullptr, 10) : 240) << 20;
+}
+// Krater: true when the block's last kProbe bytes are in VRAM.  Windows may place an allocation in host memory although the
+// card reports room for it, or move it there later (another program opens); every short read then takes three times as
+// long.  Clearing them takes about 0.02 ms in VRAM and 0.3 ms over the link; the best of three, so a busy moment is no miss.
+constexpr size_t kProbe = 8u << 20;
+bool block_in_vram(void* block, uint64_t bytes, double* ms) {
+    *ms = 1e9;
+    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    for (int i = 0; i < 3; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (cudaMemsetAsync((uint8_t*) block + bytes, 0, kProbe) != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess) return false;
+        *ms = std::min(*ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    return *ms < 0.2;
+}
+struct ResidentLayout {
+    ResidentLayout() { basalt::prefill::Prefill::set_resident_layout(true); }
+    ~ResidentLayout() { basalt::prefill::Prefill::set_resident_layout(false); }
+};
 }  // namespace
+
+// A short read with every expert in the cache: laid out in the small region.  False with an empty `e`: lend as usual.
+bool PromptRead::lend_small(PfPart& p, int64_t want, std::string& e) {
+    const uint64_t cap = own_small_bytes();
+    if (cap == 0 || beside_ || !rt_.stages.empty() || rt_.pf_parts.size() != 1 || !p.lent.empty() || p.lb != 0 ||
+        p.le != rt_.g.n_layers || want > basalt::prefill::Prefill::resident_layout_max())
+        return false;
+    const size_t n = (size_t) (rt_.g.n_layers * rt_.g.n_expert);
+    for (size_t i = 0; i < n; ++i)
+        if (rt_.host_res[i] < 0) return false;
+    const ResidentLayout mode;
+    const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
+    if (need > cap) return false;
+    const basalt::core::OnDevice on(p.dev);
+    rt_.ba_join();
+    if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
+    double probe_ms = 0;
+    if (p.own != nullptr && p.own_small && !block_in_vram(p.own, p.own_bytes, &probe_ms)) {
+        basalt::log::warn("basalt batch", "the short reads' own memory left the card (%.2f ms for 8 MiB): lending cache slots", probe_ms);
+        free_own(p);
+        p.own_retry = 32;
+    }
+    if (p.own == nullptr && p.own_retry > 0) { --p.own_retry; return false; }
+    if (p.own == nullptr) {
+        // once, for the longest chunk the limit takes: no allocation inside later reads
+        uint64_t take = need;
+        for (int64_t c = want + 256; c <= basalt::prefill::Prefill::resident_layout_max(); c += 256) {
+            const uint64_t b = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, c);
+            if (b <= cap) take = std::max(take, b);
+        }
+        // the longest chunk's size first, then the one up to 768 tokens needs: a card short of room may still take that
+        constexpr uint64_t kLess = 200ull << 20;
+        void* ptr = nullptr;
+        for (int round = 0; round < 2 && ptr == nullptr; ++round) {
+            if (round == 1) {
+                if (take <= kLess || need > kLess) break;
+                take = need;
+                for (int64_t c = want + 256; c <= basalt::prefill::Prefill::resident_layout_max(); c += 256) {
+                    const uint64_t b = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, c);
+                    if (b <= kLess) take = std::max(take, b);
+                }
+            }
+            size_t free_b = 0, total_b = 0;
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess || (uint64_t) free_b < take + (512ull << 20) ||
+                cudaMalloc(&ptr, (size_t) take + kProbe) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ptr = nullptr;
+                continue;
+            }
+            if (!block_in_vram(ptr, take, &probe_ms)) {
+                basalt::log::info("basalt batch", "%.0f MiB for the short reads landed outside the card (%.2f ms for 8 MiB)",
+                                  (double) take / 1048576.0, probe_ms);
+                (void) cudaFree(ptr);
+                ptr = nullptr;
+            }
+        }
+        if (ptr == nullptr) {
+            p.own_retry = 32;   // short reads until the next try; they lend cache slots
+            return false;
+        }
+        p.own = ptr;
+        p.own_bytes = take;
+        p.own_small = true;
+        p.own_now = false;
+        rt_.repro_prompt_note(p.cache, take);
+        basalt::log::info("basalt batch", "short reads keep their buffers in %.0f MiB of memory of their own (this one: %.0f MiB)",
+                          (double) take / 1048576.0, (double) need / 1048576.0);
+    }
+    if (!p.own_small || p.own_bytes < need) return false;
+    if (!p.own_now || want != p.sp->chunk() || p.sp->ring_depth() != basalt::prefill::Prefill::ring_slots_for(want)) {
+        if (!p.sp->relayout(want, p.own, need, e)) {
+            basalt::log::warn("basalt batch", "a short read cannot lay its buffers out in its own memory (%s)", e.c_str());
+            e.clear();
+            p.own_now = false;
+            p.first_now = -1;
+            return false;
+        }
+        p.own_now = true;
+        p.first_now = -1;
+    }
+    p.lent_chunk = 0;
+    return true;
+}
 
 struct Engine::LoanEvents {
     LoanReturn& job;
@@ -114,6 +230,7 @@ void PromptRead::free_own(PfPart& p) {
     p.own = nullptr;
     p.own_bytes = 0;
     p.own_now = false;
+    p.own_small = false;
     p.first_now = -1;   // laid out again at the next loan
 }
 
@@ -293,7 +410,7 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
     }
     // the held region goes back before a bigger one is taken (lend), so its bytes count as free
     const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
-    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + kOwnHeadroom;
+    const uint64_t floor = own_floor_bytes(o.vram_reserve_mib, kOwnHeadroom);
     return own_buffers_fit(free_now, floor, need) ? 0 : floor + need - std::min<uint64_t>(free_now, floor + need);
 }
 
@@ -372,21 +489,22 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
     for (PfPart& p : rt_.pf_parts) {
         if (p.first < 0) continue;
+        if (lend_small(p, want, e)) continue;
+        if (!e.empty()) return false;
         const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - rt_.part_slots(p, want)));
         // A read lends nothing when the card has room for its buffers of its own: its layout then sits outside the
         // cache, so no expert leaves its slot, nothing is refilled after the prompt and every window computes it
         // where it lies.  (The loan's guard, `move_routed_below`, needs the adaptive tier's usage table, which does not exist
         // when every expert is resident - the same case in which the card has room.)  One prompt path only: with
         // stages the read is exclusive and lends as idle.
-        if (!keep_loan && (beside_ || rt_.stages.empty()) && rt_.pf_parts.size() == 1) {
+        if (!keep_loan && !p.own_small && (beside_ || rt_.stages.empty()) && rt_.pf_parts.size() == 1) {
             const basalt::core::OnDevice on_own(p.dev);
             // the exact bytes of this chunk's layout at the ring depth set above (`part_slots` rounds them to slots)
             const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
             size_t free_b = 0, total_b = 0;        // the free memory the fit test read; 0 when it did not read it
             bool mem_read = false;
-            const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20;
             // the headroom the slots' cells and any other allocation need while the read runs
-            const uint64_t own_floor = reserve + rt_.kOwnHeadroom;
+            const uint64_t own_floor = own_floor_bytes(rt_.o.vram_reserve_mib, rt_.kOwnHeadroom);
             // a bigger region than the part holds: the held one goes back first, so its bytes count as free below
             // (the prompt path is idle inside `lend`, and `relayout` needs nothing of an earlier layout)
             if (p.own != nullptr && p.own_bytes < need) free_own(p);
@@ -484,7 +602,8 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                 return false;
             }
             if (!p.sp->relayout(want, p.cache->device_slot(first), span, e)) return false;
-            free_own(p);   // the layout has left its own memory
+            if (p.own_small) p.own_now = false;
+            else free_own(p);   // the layout has left its own memory
             p.first_now = first;
         }
         for (int64_t l = p.lb; l < p.le; ++l)              // this participant's layers only
@@ -576,7 +695,9 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
             const int64_t nt = rt_.sp.dflash2_tap_rows(T);
             const int64_t tail = p0 + T - nt;
             if (nt < T) rt_.dflash2.skip_prompt_gap(rt_.df_read_sess, tail);
+            basalt::core::pp::mark("on_chunk_pre");
             if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, tail, nullptr, ce)) return false;
+            basalt::core::pp::mark("df_commit");
         }
         if (rt_.dm_on) {   // the DMTP drafter's context: the same chunk rows
             const int64_t nt = rt_.sp.dflash2_tap_rows(T);
@@ -590,7 +711,9 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
     basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
+    basalt::core::pp::mark("setup");
     bool ok = lend(b0 - a0, e, split.chunk, split.head);
+    basalt::core::pp::mark("lend");
     bool ran = true;
     if (ok) {
         if (split.chunk > 0) ok = read_split(a0, b0, split, ran, e);
@@ -623,11 +746,12 @@ void Engine::release_kept_own() {
     std::vector<Freed> freed;
     if (!reading_claims.reclaim_if_no_read([&] {
             for (PfPart& p : pf_parts) {
-                if (p.own == nullptr) continue;
+                if (p.own == nullptr || p.own_small) continue;   // Krater: the short reads' region stays
                 freed.push_back({p.own, p.dev, p.cache});
                 p.own = nullptr;
                 p.own_bytes = 0;
                 p.own_now = false;
+                p.own_small = false;
                 p.first_now = -1;   // laid out again at the next loan
             }
         })) return;
@@ -644,7 +768,8 @@ bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool 
     rt_.loan_part_complete_ = false;
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
     if (release_own && !rt_.keep_own_)
-        for (PfPart& p : rt_.pf_parts) free_own(p);
+        for (PfPart& p : rt_.pf_parts)
+            if (!p.own_small) free_own(p);
     return true;
 }
 

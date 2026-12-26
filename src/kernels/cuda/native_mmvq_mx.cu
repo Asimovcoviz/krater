@@ -9,16 +9,21 @@
 // warps 8..15; a 32-warp block splits all four chains across four physical warps per logical warp (wp = 8 c + w). All
 // variants replay the exact same tree, so every output is bitwise identical across warp counts, row block sizes, load
 // widths, and column counts.
+#include "basalt/core/code_unit.hpp"
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "mx_mma.cuh"
 
 #include <cuda_runtime.h>
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace basalt::kernels {
 namespace {
@@ -359,6 +364,159 @@ __global__ void __launch_bounds__(512) mx_mmvq_rows_kernel(const uint8_t* __rest
                                               x_col_words, 0, row0, 0, (int) threadIdx.x, s_part, list + (int64_t) c * cap);
 }
 
+#if defined(__HIPCC__)
+// E4M3 codes (two bytes of `word` picked by `sel`) as F16 at 2^-8 of their value by a shift, exactly, subnormals too.
+__device__ __forceinline__ uint32_t e4m3x2_f16x2_256th(uint32_t word, uint32_t sel) {
+    using s16x2 = short __attribute__((ext_vector_type(2)));
+    const s16x2 p = __builtin_bit_cast(s16x2, __builtin_amdgcn_perm(0u, word, sel)) >> (short) 1;   // the sign doubled ...
+    return __builtin_bit_cast(uint32_t, p) & 0xBF80BF80u;                                            // ... and its copy cleared
+}
+
+// Krater: MXFP8 rows for gfx11 without its matrix units (a WMMA product was half as fast and lost the device twice at the
+// first reading, LiveKernelEvent 141, though it passed its tests: do not try it again). A wave reads one row's 128 codes at once, lane l the four at 4 l,
+// and multiplies them with its own four activations of up to four columns (F16 pair dots into FP32): a row's code word is
+// converted once for all columns. The 16 rows' sums fold across the lanes in halves, every step half the values, so that
+// lane l ends with row l & 15; the waves, which share the row's superblocks in turn, are added in halves too. A column's bits
+// depend on neither the columns beside it nor the row's place: the listed rows (GATHER) have those of the whole matrix.
+constexpr int kDotRows = 16, kDotWaves = 4;
+
+// ACT: a group takes 32 rows (two teams of four waves) and leaves relu(cap tanh(y / cap))^2 of them as one q8_1 block in Y
+// ([ncols][y_stride / 32] blocks) in place of the sums: a gateless expert's hidden row, for the product after it.
+// LOAD: the scheduler spreads the sixteen rows' loads between the four columns' products, and a wave then waits for memory many
+// times a pass (4096 -> 3072, four columns: 26.6 us for 13 MB). 1: a pass's loads all go out at the end of the pass before, 18.0
+// us. 0: as the compiler places them, the fastest with ACT and, inside a window, for tall matrices. The bits are the same.
+template <int CT, bool GATHER, bool ACT = false, int LOAD = 0>
+__global__ void __launch_bounds__(kDotWaves * (ACT ? 64 : 32)) mxfp8_mmvq_dot_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
+                                                                      float* __restrict__ Y, int n_in, int64_t y_stride, int ncols,
+                                                                      const int* __restrict__ list, const int* __restrict__ count,
+                                                                      float cap) {
+#if defined(BASALT_HIP_GFX11)
+    using half2 = _Float16 __attribute__((ext_vector_type(2)));
+    __shared__ float part[kDotWaves * (ACT ? 2 : 1)][CT][32];
+    pdl_wait();
+    const int tid = threadIdx.x, lane = tid & 31, put = tid >> 5, y0 = blockIdx.y * CT;
+    const int wave = LOAD != 0 ? (int) __builtin_amdgcn_readfirstlane(put % kDotWaves) : put % kDotWaves;
+    const int row0 = ACT ? (blockIdx.x * 2 + put / kDotWaves) * kDotRows : blockIdx.x * kDotRows;
+    if (GATHER && row0 >= count[y0]) return;   // block-uniform
+    const int64_t rb = (int64_t) (n_in / 128) * kMxBlock;
+    const uint8_t* wr[kDotRows];
+#pragma unroll
+    for (int r = 0; r < kDotRows; ++r) {
+        if constexpr (GATHER) wr[r] = W + (int64_t) list[y0 * y_stride + (row0 + r < count[y0] ? row0 + r : row0)] * rb;   // each column its own list
+        else wr[r] = W + (int64_t) (row0 + r) * rb;
+    }
+    // A column past the last multiplies the matrix's first bytes and is dropped: column 0 twice made three columns slower
+    // than four, and a branch around the load made every width up to twice as slow.
+    const uint32_t* xc[CT];
+#pragma unroll
+    for (int c = 0; c < CT; ++c) xc[c] = y0 + c < ncols ? X + (int64_t) (y0 + c) * (n_in / 32 * 9) : reinterpret_cast<const uint32_t*>(W);
+    float acc[kDotRows][CT];
+#pragma unroll
+    for (int r = 0; r < kDotRows; ++r)
+#pragma unroll
+        for (int c = 0; c < CT; ++c) acc[r][c] = 0.0f;
+    const int b = lane >> 3;   // the lane's 32-value block of a superblock
+    struct Pass { uint32_t w[kDotRows], s[kDotRows], x[CT], d[CT]; } now;
+    const auto fetch = [&](int j) {
+#pragma unroll
+        for (int c = 0; c < CT; ++c) {
+            const uint32_t* q = xc[c] + j * 36 + 9 * b;
+            now.x[c] = q[1 + (lane & 7)], now.d[c] = q[0];
+        }
+#pragma unroll
+        for (int r = 0; r < kDotRows; ++r) {
+            const uint8_t* blk = wr[r] + j * kMxBlock;
+            now.w[r] = reinterpret_cast<const uint32_t*>(blk + 4)[lane];
+            now.s[r] = blk[b];
+        }
+        __asm__ volatile("" ::: "memory");   // no load sinks below this
+    };
+    if constexpr (LOAD != 0) fetch(wave);
+#pragma unroll 1
+    for (int j = wave; j < n_in / 128; j += kDotWaves) {
+        if constexpr (LOAD != 0) {
+#pragma unroll
+            for (int r = 0; r < kDotRows; ++r) __asm__ volatile("" : "+v"(now.w[r]), "+v"(now.s[r]));
+        }
+        half2 xv[CT][2];
+        float d[CT];
+#pragma unroll
+        for (int c = 0; c < CT; ++c) {
+            uint32_t lo, hi;
+            if constexpr (LOAD != 0) {
+                mxmma::s8x4_half2(now.x[c], lo, hi);
+                xv[c][0] = __builtin_bit_cast(half2, lo), xv[c][1] = __builtin_bit_cast(half2, hi);
+                d[c] = __half2float(__ushort_as_half((unsigned short) (now.d[c] & 0xffffu))) * 512.0f;   // 2^8 the codes', 2 the bias'
+            } else {   // the order of these lines decides the schedule: taking both words first made four columns 1.7 times slower
+                const uint32_t* q = xc[c] + j * 36 + 9 * b;
+                mxmma::s8x4_half2(q[1 + (lane & 7)], lo, hi);
+                xv[c][0] = __builtin_bit_cast(half2, lo), xv[c][1] = __builtin_bit_cast(half2, hi);
+                d[c] = __half2float(__ushort_as_half((unsigned short) (q[0] & 0xffffu))) * 512.0f;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < kDotRows; ++r) {
+            const uint8_t* blk = wr[r] + j * kMxBlock;
+            const uint32_t w = LOAD != 0 ? now.w[r] : reinterpret_cast<const uint32_t*>(blk + 4)[lane];
+            const int e = (int) (LOAD != 0 ? now.s[r] : blk[b]) - 128;   // the scale's exponent, biased by 128
+            const half2 a0 = __builtin_bit_cast(half2, e4m3x2_f16x2_256th(w, 0x010C000Cu));
+            const half2 a1 = __builtin_bit_cast(half2, e4m3x2_f16x2_256th(w, 0x030C020Cu));
+#pragma unroll
+            for (int c = 0; c < CT; ++c) {
+                const float dot = __builtin_amdgcn_fdot2(a1, xv[c][1], __builtin_amdgcn_fdot2(a0, xv[c][0], 0.0f, false), false);
+                acc[r][c] = __fmaf_rn(__builtin_amdgcn_ldexpf(d[c], e), dot, acc[r][c]);
+            }
+        }
+        if constexpr (LOAD != 0)
+            if (j + kDotWaves < n_in / 128) fetch(j + kDotWaves);
+    }
+    // The dpp builtin is an integer one: given a float it returns the bits as a NUMBER (v_cvt_f32_i32_dpp), so the bits are cast.
+    // xmask 1, 2, 4, 8: each lane keeps the half of the rows its bit names and takes its partner's part of them
+    const auto fold = [&](float a, float z, bool bit, auto swap) { return (bit ? z : a) + swap(bit ? a : z); };
+#pragma unroll
+    for (int c = 0; c < CT; ++c) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i][c] = fold(acc[2 * i][c], acc[2 * i + 1][c], lane & 1, [](float v) { return __uint_as_float((uint32_t) __builtin_amdgcn_update_dpp((int) __float_as_uint(v), (int) __float_as_uint(v), 0x161, 15, 15, true)); });
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[i][c] = fold(acc[2 * i][c], acc[2 * i + 1][c], lane & 2, [](float v) { return __uint_as_float((uint32_t) __builtin_amdgcn_update_dpp((int) __float_as_uint(v), (int) __float_as_uint(v), 0x162, 15, 15, true)); });
+#pragma unroll
+        for (int i = 0; i < 2; ++i) acc[i][c] = fold(acc[2 * i][c], acc[2 * i + 1][c], lane & 4, [](float v) { return __uint_as_float((uint32_t) __builtin_amdgcn_update_dpp((int) __float_as_uint(v), (int) __float_as_uint(v), 0x164, 15, 15, true)); });
+        const float v = fold(acc[0][c], acc[1][c], lane & 8, [](float u) { return __uint_as_float((uint32_t) __builtin_amdgcn_update_dpp((int) __float_as_uint(u), (int) __float_as_uint(u), 0x168, 15, 15, true)); });
+        const uint32_t o = __builtin_amdgcn_permlanex16(__float_as_uint(v), __float_as_uint(v), 0x76543210u, 0xfedcba98u, false, false);
+        part[put][c][lane] = v + __uint_as_float(o);
+    }
+    __syncthreads();
+    if constexpr (ACT) {
+        if (put >= CT || y0 + put >= ncols) return;   // whole waves
+        const int r = lane & 15, t = lane >> 4 << 2;
+        const float y = (part[t][put][r] + part[t + 2][put][r]) + (part[t + 1][put][r] + part[t + 3][put][r]);
+        const float g = fmaxf(cap * tanhf(y / cap), 0.0f), v = g * g;
+        float amax = fabsf(v), sum = v;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        }
+        const float d = q8_1_finite(amax / 127.0f);
+        uint8_t* q = reinterpret_cast<uint8_t*>(Y) + ((int64_t) (y0 + put) * (y_stride / 32) + blockIdx.x) * 36;
+        reinterpret_cast<int8_t*>(q + 4)[lane] = q8_1_quant(v, d, amax);
+        if (lane == 0) *reinterpret_cast<decltype(q8_1_ds(d, sum))*>(q) = q8_1_ds(d, sum);
+        return;
+    }
+    if (tid >= kDotRows * CT) return;
+    const int r = tid & 15, c = tid >> 4;
+    if (y0 + c >= ncols) return;
+    Y[(int64_t) (y0 + c) * y_stride + row0 + r] = (part[0][c][r] + part[2][c][r]) + (part[1][c][r] + part[3][c][r]);
+#endif
+}
+
+// BASALT_KRATER_DOT=0: the replayed fragments instead.
+bool dot_product() {
+    static const bool on = std::getenv("BASALT_KRATER_DOT") == nullptr || std::getenv("BASALT_KRATER_DOT")[0] != '0';
+    return on && basalt::gpu::has_gfx11_wmma();
+}
+#endif
+
 template <int TY>
 void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (n_in <= 0 || n_in % (TY == 46 ? 128 : 32) != 0)
@@ -378,6 +536,27 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+#if defined(__HIPCC__)
+    if (TY == 46 && dot_product()) {
+        const auto go = [&](auto kernel, int ct) {
+            launch_pdl(kernel, dim3((unsigned) (n_out / kDotRows), (unsigned) ((ncols + ct - 1) / ct)), dim3(kDotWaves * 32), 0, s, w, x, y,
+                       n_in, (int64_t) n_out, ncols, (const int*) nullptr, (const int*) nullptr, 0.0f);
+        };
+        const auto width = [&](auto load) {
+            constexpr int L = decltype(load)::value;
+            if (ncols == 1) go(mxfp8_mmvq_dot_kernel<1, false, false, L>, 1);
+            else if (ncols == 2) go(mxfp8_mmvq_dot_kernel<2, false, false, L>, 2);
+            else go(mxfp8_mmvq_dot_kernel<4, false, false, L>, 4);   // 3 too: a kernel of three columns took 2.5 times as long
+        };
+        static const bool as_was = std::getenv("BASALT_KRATER_MMVQ_LOADS") != nullptr && std::getenv("BASALT_KRATER_MMVQ_LOADS")[0] == '0';   // measuring
+        if (as_was) width(std::integral_constant<int, 0>{});
+        else if (n_in >= 4096) width(std::integral_constant<int, 1>{});
+        else width(std::integral_constant<int, 0>{});   // alone the bundled loads win here too, in the engine's window they lost
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+            throw std::runtime_error(std::string("native MXFP8 MMVQ launch: ") + cudaGetErrorString(e));
+        return;
+    }
+#endif
     if constexpr (TY == 46) {
         const int sms = device_sms(s);
         const int blocks = row_blocks * y_tiles;
@@ -538,8 +717,36 @@ void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, c
                             int ncols, float* y, void* stream) {
     if (n_in <= 0 || n_in % 128 != 0 || cap <= 0 || cap % 16 != 0 || ncols <= 0)
         throw std::invalid_argument("native_mxfp8_mmvq_rows: n_in a multiple of 128, cap a multiple of 16");
+#if defined(__HIPCC__)
+    if (dot_product()) {
+        launch_pdl(mxfp8_mmvq_dot_kernel<1, true>, dim3((unsigned) (cap / kDotRows), (unsigned) ncols), dim3(kDotWaves * 32), 0,
+                   (cudaStream_t) stream, (const uint8_t*) weights, (const uint32_t*) x_q8_1, y, n_in, (int64_t) cap, ncols, list, count, 0.0f);
+        return;
+    }
+#endif
     launch_pdl(mx_mmvq_rows_kernel, dim3((unsigned) (cap / 16), (unsigned) ncols), dim3(512), 0, (cudaStream_t) stream,
                (const uint8_t*) weights, (const uint32_t*) x_q8_1, n_in, list, count, cap, y);
+}
+
+bool native_mxfp8_mmvq_relu2_q8(const void* weights, const void* x_q8_1, void* y_q8_1, int n_in, int n_out, int ncols, float cap,
+                                void* stream) {
+#if defined(__HIPCC__)
+    if (!dot_product() || n_in <= 0 || n_in % 128 != 0 || n_out <= 0 || n_out % 32 != 0 || ncols <= 0) return false;
+    const auto go = [&](auto kernel, int ct) {
+        launch_pdl(kernel, dim3((unsigned) (n_out / 32), (unsigned) ((ncols + ct - 1) / ct)), dim3(kDotWaves * 64), 0,
+                   (cudaStream_t) stream, (const uint8_t*) weights, (const uint32_t*) x_q8_1, (float*) y_q8_1, n_in, (int64_t) n_out,
+                   ncols, (const int*) nullptr, (const int*) nullptr, cap);
+    };
+    if (ncols == 1) go(mxfp8_mmvq_dot_kernel<1, false, true>, 1);
+    else if (ncols == 2) go(mxfp8_mmvq_dot_kernel<2, false, true>, 2);
+    else go(mxfp8_mmvq_dot_kernel<4, false, true>, 4);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("native MXFP8 MMVQ with a squared ReLU: ") + cudaGetErrorString(e));
+    return true;
+#else
+    (void) weights, (void) x_q8_1, (void) y_q8_1, (void) n_in, (void) n_out, (void) ncols, (void) cap, (void) stream;
+    return false;
+#endif
 }
 
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -547,3 +754,5 @@ void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_i
 }
 
 }  // namespace basalt::kernels
+
+BASALT_CODE_UNIT(native_mmvq_mx)

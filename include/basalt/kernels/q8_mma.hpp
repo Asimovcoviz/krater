@@ -34,4 +34,19 @@ constexpr int kMaxSegs = 10;   // a drafter's K and V for each of its five layer
 /// Up to kMaxSegs matrices of the same K over the same x (BF16 [T][K]) in one launch, each its own row tiles.
 void run(Table t, const Seg* segs, int n, int64_t K, const uint16_t* x, int T, void* stream);
 
+/// Krater (gfx11): the same projection on the int8 matrix instruction, for up to eight tokens (krater_dq.cuh).  dq_takes: the
+/// shapes it has, and BASALT_KRATER_DQ is not 0.  dq_row_scales rewrites a matrix' planes in place so a row's groups share one scale
+/// (they stay valid Q8 planes); dq_quant makes the activations' int8 form (dq_bytes of it); dq_run needs both.
+bool dq_takes(int64_t K, int64_t rows);
+int dq_bits();
+void dq_row_scales(void* planes, int64_t rows, int64_t K, void* stream);
+inline int64_t dq_bytes(int64_t K, int T) { return K * T + K * T / 16; }
+void dq_quant(const uint16_t* x, int64_t K, int T, void* q, void* stream);
+void dq_run(const Seg* segs, int n, int64_t K, const void* q, int T, void* stream);
+/// 4-bit weights for the same (K 2048 or 6144): dq4_pack makes them (dq4_bytes) from Q8 planes, dq4_run is dq_run on them (a
+/// Seg's codes: the pack, its scales: the pack + rows * K / 2).
+inline int64_t dq4_bytes(int64_t rows, int64_t K) { return rows * K / 2 + rows * K / 16; }
+void dq4_pack(const void* planes, int64_t rows, int64_t K, void* out, void* stream);
+void dq4_run(const Seg* segs, int n, int64_t K, const void* q, int T, void* stream);
+
 }  // namespace basalt::kernels::q8mma

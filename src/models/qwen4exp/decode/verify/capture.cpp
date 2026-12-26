@@ -85,6 +85,8 @@ bool Verifier::capture(int T, std::string& err) {
         return false;
     }
     const bool updated = exec_t != nullptr && stale_t;
+    size_t nodes = 0;
+    if (cudaGraphGetNodes(graph, nullptr, &nodes) != cudaSuccess) (void) cudaGetLastError();
     const cudaError_t ie = place_graph(exec_t, stale_t, graph, 0) ? cudaSuccess : cudaGetLastError();
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess) {
@@ -99,7 +101,7 @@ bool Verifier::capture(int T, std::string& err) {
         basalt::log::info("basalt verify", "captured the %d-token window (upload %s, sync %s), %ld programmatic "
                              "dependent launches", T, cudaGetErrorString(ue), cudaGetErrorString(us), pdl_n);
     else
-        basalt::log::info("basalt verify", "captured the %d-token window (upload %s, sync %s)", T,
+        basalt::log::info("basalt verify", "captured the %d-token window (%zu nodes, upload %s, sync %s)", T, nodes,
                      cudaGetErrorString(ue), cudaGetErrorString(us));
     return true;
 }

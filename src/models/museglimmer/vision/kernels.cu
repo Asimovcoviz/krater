@@ -136,11 +136,11 @@ __global__ void ln_bf16_k(const float* x, const float* w, const float* b, int W,
     for (int c = threadIdx.x; c < W; c += kThreads) y[(size_t) r * W + c] = __float2bfloat16_rn((xr[c] - mean) * inv * w[c] + b[c]);
 }
 
-__global__ void mx8_k(const float* x, const float* bias, bool gelu, int cols, int ld, uint8_t* codes, uint8_t* scales) {
+__global__ void mx8_k(const float* x, const float* bias, bool gelu, int cols, int ld, uint8_t* codes, uint8_t* scales, float alpha) {
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int g = warp; g < cols / 32; g += kThreads / 32) {
         const int c = g * 32 + lane;
-        float v = x[(size_t) r * ld + c];
+        float v = x[(size_t) r * ld + c] * alpha;
         if (bias) v += bias[c];
         if (gelu) v = gelu_erf(v);
         store_mx8(v, codes + (size_t) r * cols + c, scales + (size_t) r * (cols / 32) + g);
@@ -388,9 +388,10 @@ void launch_ln_bf16(const float* x, const float* w, const float* b, int rows, in
     if (rows > 0) ln_bf16_k<<<rows, kThreads, 0, s>>>(x, w, b, W, eps, (__nv_bfloat16*) y);
 }
 
-void launch_mx8(const float* x, const float* bias, bool gelu, int rows, int cols, int ld, void* act, cudaStream_t s) {
+void launch_mx8(const float* x, const float* bias, bool gelu, int rows, int cols, int ld, void* act, cudaStream_t s,
+                float alpha) {
     uint8_t* codes = (uint8_t*) act;
-    if (rows > 0) mx8_k<<<rows, kThreads, 0, s>>>(x, bias, gelu, cols, ld, codes, codes + (size_t) rows * cols);
+    if (rows > 0) mx8_k<<<rows, kThreads, 0, s>>>(x, bias, gelu, cols, ld, codes, codes + (size_t) rows * cols, alpha);
 }
 
 void launch_qkv(const float* g, const float* bias, const int32_t* order, const float* inv_freq, int gw, int r0, int rows,

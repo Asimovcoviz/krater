@@ -1,3 +1,4 @@
+#include "basalt/core/redraw_seed.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
@@ -154,6 +155,10 @@ bool Verifier::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, siz
         sp.counter = (uint64_t) pos0 + (uint64_t) t;
         if (hist_d_ != nullptr) { hist = hist_d_ + (size_t) t * (size_t) hist_len_; hist_n = (int) hist_len_; }
     }
+    // KRATER: a number of its own. The window drew this row with (seed, position) already and the pick was refused, so the same
+    // number is known to lie in a refused token's share: under the mask it would favour the tokens listed after that share.
+    // A row refused again (a second guard) has another mask or bias and so takes another number.
+    sp.seed = basalt::core::redraw_seed(sp.seed, allow_mask, bias, (int) n_vocab_);
     sp.allow_mask = allow_mask != nullptr ? row_mask_device_ : nullptr;
     sp.n_drawn = 0;
     sp.drafts = nullptr;
@@ -186,6 +191,11 @@ bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float*
                                   lp_buf_, cs_);
     return cudaMemcpyAsync(host, d_out, (size_t) n * kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost, cs_) ==
                cudaSuccess && cudaStreamSynchronize(cs_) == cudaSuccess;
+}
+
+bool Verifier::copy_head_input(int n, float* host) const {
+    if (next_ != nullptr || head_mixed_ == nullptr) return false;
+    return basalt::core::device_copy(host, head_mixed_, (size_t) n * (size_t) g_->n_embd * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
 bool Verifier::copy_logits(int t, float* host) const {

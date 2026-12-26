@@ -1413,6 +1413,31 @@ void free_region(void* p, uint64_t bytes) {
     VirtualFree(p, 0, MEM_RELEASE);
 }
 
+bool local_vram_budget(uint64_t& budget, uint64_t& used, const char* luid) {
+    budget = used = 0;
+    static IDXGIFactory1* factory = [] {
+        IDXGIFactory1* f = nullptr;
+        return SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**) &f)) ? f : nullptr;
+    }();
+    if (!luid || !factory) return false;
+    bool found = false;
+    for (UINT i = 0; !found; ++i) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (factory->EnumAdapters1(i, &adapter) != S_OK) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        IDXGIAdapter3* a3 = nullptr;
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && std::memcmp(&desc.AdapterLuid, luid, 8) == 0 &&
+            SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), (void**) &a3))) {
+            found = SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) && info.Budget > 0;
+            a3->Release();
+        }
+        adapter->Release();
+        if (found) budget = info.Budget, used = info.CurrentUsage;
+    }
+    return found;
+}
+
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t node_mask, bool shared_mapping) {
     limit = 0;
     why.clear();
@@ -1698,6 +1723,8 @@ void free_region(void* p, uint64_t bytes) {
     if (!p) return;
     munmap(p, bytes);
 }
+
+bool local_vram_budget(uint64_t& budget, uint64_t& used, const char*) { budget = used = 0; return false; }
 
 bool pin_budget(uint64_t&, std::string&, const char*, uint32_t, bool) { return false; }   // no OS-side budget below the driver's own limit
 #endif

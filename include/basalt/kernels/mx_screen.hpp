@@ -27,4 +27,24 @@ void mx_screen_pack_rows(const void* head_mxfp8, int n_in, int64_t n_rows, int64
 void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
                     const int32_t* map, void* scratch, int32_t* out_id, float* out_prob, float* out_logprob, void* stream);
 
+/// How a chain of drafts is drawn (device memory: a captured chain reads each reply's own values from it).
+struct ScreenDraw {
+    float temperature = 0.0f;   // the proposal's; 0: the draft stays the argmax
+    int32_t k = 0;              // the rows it draws from, the best of the rescored ones, 1 .. kScreenDrawK
+    uint64_t seed = 0, pos0 = 0;   // the draft at `pos` takes the uniform of (seed, pos) on the drafts' own stream
+};
+constexpr int kScreenDrawK = 16;
+constexpr int kScreenCands = 64;
+/// The rescored rows of a call: tokens and exact logits (-1 and -inf past the last), for measurements.
+struct ScreenCands {
+    int32_t id[kScreenCands];
+    float z[kScreenCands];
+};
+/// Behind mx_screen_top1 on the same scratch: a draw in place of its pick.  The proposal is the softmax of the best `k`
+/// distinct tokens' exact logits over `temperature`: q_ids / q_p[kScreenDrawK] (-1 / 0 past the last), what a sampler that
+/// verifies the draft needs (SamplerParams::q_ids).  out_id: the draw.  `cands` (may be null): every rescored row.
+/// Rows the screen leaves out only cost acceptance.  Capturable.
+void mx_screen_draw(const void* scratch, int64_t n_rows, const int32_t* map, const ScreenDraw* how, int step, int32_t* out_id,
+                    int32_t* q_ids, float* q_p, ScreenCands* cands, void* stream);
+
 }  // namespace basalt::kernels

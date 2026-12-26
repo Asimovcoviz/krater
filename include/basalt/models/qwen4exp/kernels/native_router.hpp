@@ -33,6 +33,8 @@ struct ResidentPlanArgs {
     const float* q8_x = nullptr;   ///< optional activation [n_tok, q8_n_embd] to quantize into q8_out in the same launch
     void* q8_out = nullptr;        ///< optional Q8_1 output [n_tok, q8_n_embd / 32]
     int q8_n_embd = 0;             ///< activation width (multiple of 32)
+    const void* next_w[2] = {nullptr, nullptr};   ///< KRATER: the shared expert's gate and up, pulled into the L2 (krater_prefetch.cuh)
+    size_t next_bytes[2] = {0, 0};
 };
 /// native_router_multi followed by resident_plan over its n_tok * k entries, in one launch with the same outputs
 /// (n_tok * k at most kRoutePlanMax).
@@ -45,6 +47,10 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
 void native_router_bf16_pair_plan_t1(const float* x, const uint16_t* w_router, float* logits, int n_expert,
                                      const uint16_t* w_gate, float* gate_out, int n_in, int32_t* ids, float* weights,
                                      int k, bool norm, const ResidentPlanArgs& plan, void* stream);
+/// Small-window (2..8 tokens, n_tok * k <= 64) fused BF16 router + shared-expert gate GEMV + resident plan.
+void native_router_bf16_pair_plan_multi(const float* x, const uint16_t* w_router, float* logits, int n_expert,
+                                        const uint16_t* w_gate, float* gate_out, int n_in, int n_tok, int32_t* ids,
+                                        float* weights, int k, bool norm, const ResidentPlanArgs& plan, void* stream);
 #endif
 /// Residency-biased routing (opt-in, changes the output): n_tok rows as native_router_multi, except that an
 /// expert a GPU holds (any table of `held` has a slot for it) is picked as if its probability were exp(lambda) times

@@ -163,7 +163,7 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
         }
         if (r.ok() && i < images.size()) {
             const auto tp = Clock::now();
-            r = sess.prefill_embeddings(images[i].rows.data(), images[i].n_rows, pos, images[i].grid);
+            r = sess.prefill_embeddings(images[i].rows.data(), images[i].n_rows, pos, images[i].grid, basalt::model::PrefillCallbacks{});
             basalt::log::info("basalt generate", "image prefill %d rows in %.0f ms", images[i].n_rows,
                          std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
             pos += images[i].n_rows;

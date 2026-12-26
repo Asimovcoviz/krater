@@ -76,12 +76,23 @@ GLM4_PATTERNS = [
     r"|\s+(?!\S)"
     r"|\s+",
 ]
-PRE_PATTERNS = {"joyai-llm": JOYAI_PATTERNS, "hy_v4": JOYAI_PATTERNS, "inkling2": INKLING2_PATTERNS,
+# `mistral5` (Krater; Mistral 5's Tekken v15, llama.cpp's `tekken-num3`): the one expression of the release's tekken.json, as
+# the pack's `mistral5.tokenizer.pattern` holds it and the engine's pretok_cased splits: digits in threes from the run's end.
+MISTRAL5_PATTERNS = [
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+",
+]
+PRE_PATTERNS = {"mistral5": MISTRAL5_PATTERNS, "tekken-num3": MISTRAL5_PATTERNS, "joyai-llm": JOYAI_PATTERNS, "hy_v4": JOYAI_PATTERNS, "inkling2": INKLING2_PATTERNS, "museglimmer": INKLING2_PATTERNS,
                 "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS}
-PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "hy_v4": "HY_V4", "inkling2": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4"}
+PRE_SOURCES = {"mistral5": "TEKKEN", "tekken-num3": "TEKKEN", "joyai-llm": "JOYAI_LLM", "hy_v4": "HY_V4", "inkling2": "GPT4O", "museglimmer": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
-IGNORE_MERGES = {"inkling2", "glm4", "glm5", "qwen4"}   # qwen4: the qwen35 split, tiktoken-encoded
+IGNORE_MERGES = {"mistral5", "tekken-num3", "inkling2", "museglimmer", "glm4", "glm5", "qwen4"}   # qwen4: the qwen35 split, tiktoken-encoded
 # SentencePiece-style BPE (its normalizer turns a space into U+2581, with byte fallback), as the engine's tokenizer runs it
 # for these models: a span between special tokens is one piece; a piece starts from its characters, each a one-character
 # entry or else its bytes' fallback tokens (<0xNN>, GGUF type 6), U+2581 read as a space; then the merges by rank
@@ -105,6 +116,11 @@ class Tokenizer:
                  pre: str = "qwen35", special_ids: dict[str, int] | None = None):
         self.tokens = tokens
         self.pre = pre
+        # an unknown split would be taken as Qwen's and cost quality with no word of it (Krater)
+        if pre not in PRE_PATTERNS and pre not in ("qwen35", "qwen4", "qwen2"):
+            print(f"[tokenizer] WARNING: no split for pre-tokenizer {pre!r}, using qwen35's", file=sys.stderr, flush=True)
+        if pre in ("mistral5", "tekken-num3") and token_types:    # the pack calls these two user-defined: they are control tokens
+            token_types = [3 if t in ("[THINK]", "[/THINK]") else y for t, y in zip(tokens, token_types)]
         self.token_types = token_types
         self.special_ids = special_ids or {}
         self.ids = {t: i for i, t in enumerate(tokens)}

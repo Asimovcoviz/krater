@@ -20,4 +20,8 @@ void mxfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                          int r0, int r1);
 
+/// out[t][r] = w_r . a[t] for rows [r0, r1), whole stripes of 128, of a matrix in the column form (kernels/mxfp4_col.hpp) and an
+/// activation without negative codes: the columns where every token's code is zero are not read.
+void mxfp4_512_down_cols(const uint8_t* w, int n, const void* const* act, int nt, float* const* out, int r0, int r1);
+
 }  // namespace basalt::kernels::cpu

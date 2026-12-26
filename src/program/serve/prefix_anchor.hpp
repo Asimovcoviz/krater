@@ -23,9 +23,22 @@ struct HeldMeet {
     bool respelled() const { return held > 0 && !exact; }
 };
 
-/// Whether a respelled held prefix ends before the first image (`-1` means no image).
-inline bool respell_before_media(const HeldMeet& meet, int64_t media_start) {
-    return meet.respelled() && (media_start < 0 || meet.resume <= media_start);
+/// Where the prompt's pictures lie once the held ids stand for the prompt's first tokens. A picture before the resume
+/// boundary has to be the held conversation's own picture at that place (the ids are only pads, `hash` tells them apart)
+/// and takes its position; one after it moves with the prompt's tail. False: the held conversation has other pictures.
+template <class Img>
+bool respell_media(const HeldMeet& meet, const std::vector<Img>& held, const std::vector<Img>& prompt, std::vector<Img>& out) {
+    out.clear();
+    size_t k = 0;
+    for (const Img& p : prompt) {
+        if (p.start >= meet.resume) {
+            out.push_back({p.start + meet.held - meet.resume, p.hash});
+        } else {
+            if (k >= held.size() || held[k].hash != p.hash || held[k].start >= meet.held) return false;
+            out.push_back(held[k++]);
+        }
+    }
+    return k == held.size();
 }
 
 /// The held ids past the common prefix that may be respelled: a reply's worth.

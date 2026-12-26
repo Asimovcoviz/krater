@@ -14,12 +14,15 @@
 // each row's best candidates picks the drafts, each with its chance. The model checks every draft: drafts change only the speed.
 #pragma once
 
+#include "basalt/core/krater_wait.hpp"
+#include "basalt/core/small_copy.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/model.hpp"
+#include "models/museglimmer/stage_clock.hpp"
 
 #include <cuda_runtime.h>
 
@@ -92,7 +95,7 @@ struct DraftState {
     float* conf_h = nullptr;
     int32_t* tok_h = nullptr;        ///< pinned staging: a block's tokens [kRows], positions [kRows][3], a commit's positions
     int32_t* pos_h = nullptr;
-    int32_t* cpos_h = nullptr;       ///< [kBatchRows][3]
+    int32_t* cpos_h = nullptr;       ///< [kBatchRows][3] (a batch's; a session's own commits write theirs on the card)
     int pending = 0;                 ///< drafts the last draft_begin started
     /// The block's drafts as a best-first tree (kernels::candidate_tree over the same candidates, the anchor its root): a
     /// solo window's drafts are its first nodes (draft_end), verified as a tree (tree_window). Device, then its pinned copy.
@@ -101,13 +104,9 @@ struct DraftState {
     float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
-    cudaStream_t tree_stream = nullptr;   ///< the tree's walk beside the path's
-    cudaEvent_t tree_go = nullptr, tree_done = nullptr;
-    ~DraftState() {
-        if (tree_go) cudaEventDestroy(tree_go);
-        if (tree_done) cudaEventDestroy(tree_done);
-        if (tree_stream) cudaStreamDestroy(tree_stream);
-    }
+    core::KraterWait wait;           ///< a lone block's end, polled (draft_end)
+    bool penalties = false;          ///< the last window drew under penalties, which a tree window does not take: chains
+    bool marked = false;             ///< the last draft_begin marked it
 };
 
 
@@ -142,16 +141,23 @@ struct DraftOps {
     }
     int ff() const { return w.g.n_ff; }
     const void* norm(spec::dflash2::Kind, int, const float* x, const float* nw, int R) {
+        stage_time("D attn+conv", s);
         kernels::wgemm::norm_pack(x, nw, w.g.eps, g.n_embd, R, abuf, xn, s);
+        stage_time("D norms", s);
         return abuf;
     }
     const void* act_of(const float* x, int cols, int R) {
+        stage_time("D attn+conv", s);
         kernels::wgemm::pack(x, cols, cols, R, abuf, s);
+        stage_time("D pack", s);
         return abuf;
     }
     const void* act(spec::dflash2::Kind, int, const float* x, int cols, int R) { return act_of(x, cols, R); }
     static kernels::wgemm::Matrix mat(const Mat& m, float* y, int64_t ld) { return {m.w, m.rows, m.scale, y, ld}; }
-    void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
+    void run(kernels::wgemm::Call& c, const void* a, int R) {
+        kernels::wgemm::gemm(c, a, R, ws, s);
+        stage_time(c.fmt == kernels::wgemm::Format::Bf16 ? "D conv weights" : c.n == 3 ? "D qkv" : c.n == 2 ? "D gate+up" : "D down+o", s);
+    }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
         kernels::wgemm::Call c;
@@ -202,11 +208,9 @@ struct DraftOps {
     }
 };
 
-// rows' positions pos .. pos + n - 1 as [n][3] (every axis the same) in pinned `h`, then on the device in `d`
-inline void upload_positions(int32_t* h, int32_t* d, int n, int64_t pos, cudaStream_t s) {
-    for (int t = 0; t < n; ++t) h[t * 3] = h[t * 3 + 1] = h[t * 3 + 2] = (int32_t) (pos + t);
-    cudaMemcpyAsync(d, h, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
-}
+/// Rows' positions pos .. pos + n - 1 as [n][3] (every axis the same), written on the card: a pinned staging buffer was
+/// overwritten by the next commit while the last one's copy still waited (a tree window, then a lookup's window).
+void fill_positions(int32_t* d, int n, int64_t pos, void* stream);
 
 // What the rings hold once rows pos .. pos + n - 1 are committed: a jump past the last row, a rewind below the first or
 // a new conversation leave only these.

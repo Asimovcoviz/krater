@@ -1,6 +1,8 @@
 // src/models/museglimmer/session_prompt.cpp - a Muse Glimmer session's prompt: the chunks of the canonical grid.
 #include "models/museglimmer/session_internal.hpp"
+#include "models/museglimmer/stage_clock.hpp"
 
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/vision/video.hpp"
 
 namespace basalt::models::museglimmer {
@@ -17,6 +19,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    m_.encoder().release();   // as prefill_embeddings: nothing where the buffers are back already
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     std::string err;
@@ -35,6 +38,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
             if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps);
+            stage_time("L drafter", ps);
+            core::KraterTime::get().window_end("basalt museglimmer", ps, 6);
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
@@ -77,7 +82,7 @@ model::Result Session::lend_encoder() {
     enc.set_lender({[sh, spare](uint64_t want, std::string& e) {
                         sh->prompt.park();
                         size_t free_b = 0, total_b = 0;
-                        cudaMemGetInfo(&free_b, &total_b);
+                        core::gpu_mem_info(&free_b, &total_b);   // (the driver's own figure leaves other programs out)
                         if (free_b >= want + spare) return true;
                         std::string ue;
                         if (!sh->prompt.unpark(ue)) basalt::log::error("basalt museglimmer", "the prompt path's buffers: %s", ue.c_str());
@@ -153,6 +158,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);
+            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, stream_);   // the drafter's context goes on across a picture
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
         }

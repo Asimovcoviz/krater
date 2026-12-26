@@ -15,6 +15,9 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/core/card_alive.hpp"
+#include "basalt/core/code_unit.hpp"
+#include "basalt/kernels/mx_sample.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
@@ -25,6 +28,8 @@
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/spec/draft_vocab.hpp"
 
+#include <cstdlib>
+#include <cstring>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -53,6 +58,10 @@ constexpr int kAdmitMargin = 2;
 constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f, 1.294f, 1.0f,   0.971f, 1.088f, 0.824f,
                                          0.882f, 0.824f, 0.912f, 0.853f, 1.0f,   0.735f, 0.971f, 0.794f, 1.059f, 1.0f,
                                          0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 1.9f};
+// Krater: the copies beside the homes (core::ExpertTierSpec::ext_weights). Up to about six missing experts the card's own work
+// hides the CPU's, every further one costs 40 us; layers 0-5 make 70 % of that waiting. From a replay of recorded choices with
+// the measured curve, either half of the recording checked on the other.
+constexpr float kCopyWeights[29] = {105, 120, 85, 45, 65, 45, 1, 1, 10, 1, 1, 1, 1, 1, 10, 1, 10, 1, 10, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0};
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
@@ -267,11 +276,23 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
 
 model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                                   std::vector<std::unique_ptr<model::ModelSession>>&) {
+    // Krater: the kernels' code goes to the card first, while it is empty and quiet (core/code_unit.hpp). BASALT_KRATER_CODE=0: at
+    // each file's first launch, as HIP does it.
+    if (const char* v = std::getenv("BASALT_KRATER_CODE"); v == nullptr || *v != '0')
+        core::CodeCheck::get().load({"moe_mxfp8", "elementwise", "expert_plan", "router", "row_norm", "native_mmvq_mx", "native_bf16", "mx_screen", "mxfp4_col", "ops", "sdsa", "moe_ring", "streams"});
     if (req.paths.empty()) return {model::Status::Error, "mistral5: no model path"};
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "mistral5: " + err};
     flags_ = req;
+    // Krater: PACK.mtp beside the pack holds a retrained MTP block (BASALT_KRATER_MTP=FILE: another, 0: the pack's own)
+    if (pack_.geo.mtp_layers > 0 && req.spec >= 2) {
+        const char* own_mtp = std::getenv("BASALT_KRATER_MTP");
+        uint64_t size = 0;
+        mtp_file_ = own_mtp != nullptr && *own_mtp ? (std::string(own_mtp) == "0" ? "" : own_mtp)
+                    : platform::file_size(path + ".mtp", size) ? path + ".mtp" : "";
+        pack_.geo.mtp_fuse = !mtp_file_.empty();
+    }
     // the MTP block's experts are the pack's last layer: without the drafter nothing reads them, so the tier leaves them out
     // (idea from #3131 by Amekn)
     if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
@@ -363,8 +384,15 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             !mx8(b + "eh_proj", E, 2 * E, reads, file, m.eh, err) || !sdsa(b, reads, file, m.sdsa, err) ||
             !moe(b, g.n_moe, reads, file, m.moe, err))
             return fail(err);
+        if (g.mtp_fuse) {
+            m.fuse = {static_cast<const uint8_t*>(device_buf(mx8_bytes(E, 3 * E))), E, 3 * E};
+            if (!m.fuse.w) return fail("out of device memory for the MTP block's fuse matrix");
+        }
         mtp_ = true;
         drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+        // Krater: the block feeds itself, so a chain may run past the depth it names (draft_end makes the late steps only
+        // where a window would verify them)
+        if (const char* t = std::getenv("BASALT_KRATER_DEPTH"); t && req.spec > 1) drafts_ = std::clamp(std::atoi(t), 1, kMaxDrafts);
         if (!draft_vocab(err)) return fail(err);
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
         const int64_t dv = dmap_ ? dhead_.rows : V;
@@ -373,6 +401,12 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+    }
+    if (const char* t = std::getenv("BASALT_KRATER_TARGET_HEAD"); (!t || std::atoi(t) != 0) && basalt::kernels::mx_sample_supported((int) E) && V % 32 == 0) {
+        const size_t copy = basalt::kernels::mx_sample_bytes((int) E, V), scr = basalt::kernels::mx_sample_scratch_bytes((int) E, V, basalt::kernels::kSampleRows);
+        if (!(sample_copy_ = (uint8_t*) device_buf(copy)) || !(sample_scratch_ = device_buf(scr)))
+            return fail("the head's 2-bit copy: " + std::to_string((copy + scr) >> 20) + " MiB");
+        basalt::log::info("basalt mistral5", "head: a 2-bit copy of its %lld rows for the picks, %.0f MiB", (long long) V, (double) (copy + scr) / (1 << 20));
     }
     for (const ExpertLayer& el : pack_.experts)
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
@@ -453,6 +487,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         lay.d_type = el.d_type;
         lay.offset = el.offset;
         lay.blob_bytes = el.blob_bytes;
+        lay.relu2_cap = g.clamp;   // without it the CPU reads a gate the pack does not have
         s.layers.push_back(lay);
     }
     s.path = req.paths.front();
@@ -474,12 +509,22 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    if (const char* v = std::getenv("BASALT_KRATER_SWAP")) {   // Krater: uses,claims a row,half life,margin (measurements)
+        if (std::sscanf(v, "%d,%d,%d,%d", &s.admit_uses, &s.claims_per_row, &s.victim_half_life, &s.admit_margin) != 4)
+            basalt::log::warn("basalt mistral5", "BASALT_KRATER_SWAP wants four numbers");
+    }
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
+    if (layers == g.n_moe + 1 && std::getenv("BASALT_KRATER_DRAFT_LAYER_LAST") == nullptr) s.ext_first_layer = g.n_moe;   // the drafts have no other way to these experts
+    const char* copies = std::getenv("BASALT_KRATER_COPIES");   // measuring: 0 evenly, N at most N copies for the drafter's layer
+    if (layers == g.n_moe + 1 && !(copies && copies[0] == '0')) s.ext_weights.assign(std::begin(kCopyWeights), std::end(kCopyWeights));
+    s.ext_first_most = copies && std::atoi(copies) > 0 ? std::atoi(copies) : 280;   // measured: 200 +1.5 %, but each expert its layer lacks costs drafts
+    if (copies && copies[0] == '0') s.ext_first_most = -1;
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;
     }
+    s.down_by_cols = std::getenv("BASALT_KRATER_ROWS") == nullptr;   // Krater: five of six activations are zero, their columns are skipped
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
@@ -501,6 +546,39 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     res.modules = kModuleRoom;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
+    return true;
+}
+
+// Krater: a retrained MTP block (the file krater/mistral_drafter.py writes: 8 bytes of header length, a JSON header
+// {name: [offset, bytes]}, the tensors as the pack stores them) over the pack's own, and its fuse matrix.
+bool Mistral5Model::mtp_weights(const std::string& path, std::string& err) {
+    const MtpWeights& m = mtp_w_;
+    const struct { const char* name; const void* to; } all[] = {
+        {"mtp.enorm", m.enorm}, {"mtp.hnorm", m.hnorm}, {"mtp.norm", m.norm}, {"mtp.eh_proj", m.eh.w}, {"mtp.attn_norm", m.attn_norm},
+        {"mtp.attn_qkv", m.sdsa.qkv.w}, {"mtp.attn_out", m.sdsa.out.w}, {"mtp.ffn_norm", m.ffn_norm}, {"mtp.moe_norm", m.moe.norm},
+        {"mtp.moe_router", m.moe.router.w}, {"mtp.moe_lat_down", m.moe.lat_down.w}, {"mtp.moe_lat_norm", m.moe.lat_norm},
+        {"mtp.moe_lat_up", m.moe.lat_up.w}, {"mtp.shexp_up", m.moe.sh_up.w}, {"mtp.shexp_down", m.moe.sh_down.w}, {"mtp.fuse", m.fuse.w}};
+    std::vector<uint8_t> head(8), raw;
+    if (!core::read_range_at(core::FileRange(path, 0, 8), 0, head.data(), 8, err)) return false;
+    uint64_t n = 0;
+    std::memcpy(&n, head.data(), 8);
+    if (n > (1ull << 20)) return err = path + " is not an MTP block's file", false;
+    head.resize((size_t) n);
+    core::Json j;
+    if (!core::read_range_at(core::FileRange(path, 8, n), 0, head.data(), n, err) || !core::parse_json((const char*) head.data(), head.size(), j, err)) return false;
+    for (const auto& t : all) {
+        const core::Json* e = j.get(t.name);
+        if (!e || !e->is_array() || e->items.size() != 2) return err = path + ": " + t.name + " is missing", false;
+        const uint64_t off = (uint64_t) e->items[0].num(), bytes = (uint64_t) e->items[1].num();
+        const TensorRef* own = pack_.find(t.name);
+        const uint64_t want = own ? own->bytes : mx8_bytes(m.fuse.rows, m.fuse.K);
+        if (bytes != want) return err = path + ": " + t.name + " has another size", false;
+        raw.resize((size_t) bytes);
+        if (!core::read_range_at(core::FileRange(path, 8 + n + off, bytes), 0, raw.data(), bytes, err)) return false;
+        if (cudaMemcpy(const_cast<void*>(t.to), raw.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+            return err = path + ": " + t.name + " did not copy to the card", false;
+    }
+    basalt::log::info("basalt mistral5", "the MTP block comes from %s", path.c_str());
     return true;
 }
 
@@ -537,6 +615,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
     }
+    if (pack_.geo.mtp_fuse && !mtp_weights(mtp_file_, err)) return {model::Status::Error, "mistral5: " + err};
+    if (sample_copy_) {   // the head is on the card now
+        basalt::kernels::mx_sample_pack(head_.w, (int) head_.K, head_.rows, sample_copy_, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the head's 2-bit copy failed"};
+    }
     if (head_screen_) {   // the draft head is on the card now
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
@@ -547,9 +630,53 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         if (!s) return {model::Status::Error, "mistral5: " + err};
         sessions.push_back(std::move(s));
     }
+    core::card_alive(true, "loaded");
+    core::KraterTime::get().crumbs(basalt::kernels::leave_word);   // the first prompts (Session::prefill_chunk ends them)
+    check_card("loaded");
+    if (core::CodeCheck::get().changed("loaded") > 0) return {model::Status::Error, "mistral5: the kernels' code changed on the card while the model loaded"};
+    if (const char* v = std::getenv("BASALT_KRATER_LOAD_PROBE")) {   // FILE,KERNEL,TIMES: a test of the code's way to the card
+        const std::string t = v;
+        const size_t i = t.find(','), j = t.rfind(',');
+        if (i != j) core::CodeCheck::get().probe(t.substr(0, i).c_str(), t.substr(i + 1, j - i - 1).c_str(), std::atoi(t.c_str() + j + 1)), core::card_alive(true, "the code probe");
+    }
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
+    // Krater: the prompt's room holds experts while no prompt is read (PromptPath::begin borrows the block)
+    if (std::getenv("BASALT_KRATER_FREE") == nullptr) {   // has_main_homes is never true on one card: 1 is ExpertHome::Peer
+        const uint64_t filled = tier_->fill_idle(kModuleRoom);
+        prompt_reserve_bytes_ = prompt_reserve_bytes_ > filled ? prompt_reserve_bytes_ - filled : 0;
+        core::card_alive(true, "free VRAM filled");
+    }
     return {};
+}
+
+void Mistral5Model::check_card(const char* when) {
+    if (!core::CardCheck::on()) return;
+    using Block = core::CardCheck::Block;
+    if (!checked_) {
+        std::vector<Block> v;
+        for (void* p : dev_) {
+            void* b0 = nullptr;
+            size_t n = 0;
+            if (hipMemGetAddressRange((hipDeviceptr_t*) &b0, &n, (hipDeviceptr_t) p) == hipSuccess && n > 0) v.push_back({"weights " + std::to_string(v.size()), (const uint8_t*) p, n / 4 * 4, {}});
+        }
+        for (size_t l = 0; l < pack_.experts.size(); ++l)
+            for (int e = 0; e < pack_.geo.n_expert; ++e)
+                if (const uint8_t* d = tier_->locate((int) l, e).dev) v.push_back({"expert " + std::to_string(l) + "/" + std::to_string(e), d, pack_.experts[l].blob_bytes / 4 * 4, {}});
+        check_.note(std::move(v));
+        checked_ = true;
+    } else {
+        check_.changed(when);
+    }
+    std::vector<Block> ram;
+    size_t most = 0;
+    for (size_t l = 0; l < pack_.experts.size(); ++l)
+        for (int e = 0; e < pack_.geo.n_expert; ++e) {
+            if (tier_->locate((int) l, e).dev) continue;
+            if (const uint8_t* h = tier_->host_blob((int) l, e)) ram.push_back({"expert " + std::to_string(l) + "/" + std::to_string(e), h, pack_.experts[l].blob_bytes / 4 * 4, {}});
+            most = std::max<size_t>(most, pack_.experts[l].blob_bytes);
+        }
+    if (!ram.empty()) check_.host_view(ram, most, when);
 }
 
 uint64_t Mistral5Model::prompt_room() const {

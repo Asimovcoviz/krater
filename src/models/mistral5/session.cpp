@@ -2,6 +2,7 @@
 // session_bytes.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/small_copy.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -23,7 +24,7 @@ size_t q8_bytes(int64_t rows, int64_t K) { return (size_t) rows * (size_t) (K / 
 
 int64_t proj_width(const Geometry& g) {
     return std::max<int64_t>({(int64_t) g.gdp.conv_cols() + g.gdp.out_cols(), (int64_t) g.n_head * g.head_dim + 2 * g.head_dim,
-                              2 * (int64_t) g.n_embd});   // the MTP block's concatenated input too
+                              (2 + (int64_t) g.mtp_fuse) * g.n_embd});   // the MTP block's concatenated input too
 }
 
 // The forward's scratch of `R` rows through `a` (bytes -> pointer). `context`: the keys an attention row reads at most.
@@ -34,7 +35,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
-    w.streams = f((int64_t) R * kStreams * E);
+    w.streams = f((int64_t) R * (kStreams + g.mtp_fuse) * E);   // behind them a fused MTP block's taps, BF16 [R][2][E]
     // Prompt chunks finish the routed branch before the mixer and the shared MLP. Window branches can overlap.
     const bool chunk = R > kRows && !batch;
     // Count disjoint buffers for the tier's placement budget. Reuse their space only when laying out a prompt:
@@ -62,6 +63,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t records = (int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n());
     const bool overlay = split && offset % 64 == 0 && offset + hidden <= tail && (hidden - records) % 64 == 0 &&
                          std::max(history, out) + records <= hidden;
+    w.shared = share;
     w.xa = f(hidden), w.xr = pack ? nullptr : f(hidden);
     if (!share) w.xf = f(hidden);
     w.upd = overlay ? nullptr : f(hidden), w.routed = f(hidden);
@@ -84,7 +86,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
     w.qf = chunk ? w.gn : f(idx), w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = chunk ? scratch : f(att);
-    const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
+    const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, (2 + (int64_t) g.mtp_fuse) * E});
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
     w.ffh = f(RW * wide);
     w.xq = a(q8_bytes(RW, wide));
@@ -131,7 +133,7 @@ std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
 // DeltaProduct states and records, its window's logits and final states, its picks, its drafter's own rows.
 struct Own {
     float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
-    float *logits = nullptr, *h_last = nullptr;
+    float *logits = nullptr, *h_last = nullptr, *tap = nullptr;
     int32_t* pick = nullptr;
 };
 
@@ -146,6 +148,7 @@ void lay_own(Own& o, const Geometry& g, A&& a) {
     o.logits = f((int64_t) kRows * g.n_vocab);
     o.h_last = f((kRows + 1) * E);   // the previous state followed by the window, contiguous for MTP history
     o.pick = (int32_t*) a(4 * 32);
+    if (g.mtp_fuse) o.tap = f(kRows * E);   // the head's states apart from those the MTP block reads
 }
 
 // A bump allocator over a region (null: counting only), 256-byte aligned pieces.
@@ -175,6 +178,9 @@ template <class A>
 void lay_draft_own(Drafts& d, A&& a) {
     d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
+    d.how = (bk::ScreenDraw*) a(sizeof(bk::ScreenDraw));
+    d.q_ids = (int32_t*) a((size_t) kMaxDrafts * bk::kScreenDrawK * 4), d.q_p = (float*) a((size_t) kMaxDrafts * bk::kScreenDrawK * 4);
+    d.cands = (bk::ScreenCands*) a((size_t) kMaxDrafts * sizeof(bk::ScreenCands));
 }
 // The bytes of a session's fixed region.
 uint64_t fixed_bytes(const Geometry& g, bool mtp) {
@@ -351,8 +357,6 @@ bool Mistral5Model::shared_init(std::string& err) {
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     if (backed_ > 0) pk_.trim(0, m_.kv_pool());
-    for (cudaEvent_t& e : stage_ev_)
-        if (e) cudaEventDestroy(e);
     graphs_.clear();
     ds_.graphs.clear();
     for (void* p : bufs_) cudaFree(p);
@@ -364,11 +368,6 @@ void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, b
 bool Session::init(std::string& err) {
     stream_ = m_.stream();   // every session's: a slot's work never runs beside another's on the shared buffers
     side_ = m_.side(), fork_ev_ = m_.fork_ev(), join_ev_ = m_.join_ev();
-    for (cudaEvent_t& e : stage_ev_)
-        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
-            err = "cannot create an event";
-            return false;
-        }
     w_ = m_.batch().solo;
     // the cells: every cache's of a position side by side in one range of the pool, backed as the conversation grows
     const bool mtp = m_.mtp() != nullptr;
@@ -393,7 +392,7 @@ bool Session::init(std::string& err) {
     }
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
-    logits_ = o.logits, lp_ = m_.batch().lp, h_last_ = o.h_last, tap_ = h_last_ + g_.n_embd, pick_ = o.pick;
+    logits_ = o.logits, lp_ = m_.batch().lp, h_last_ = o.h_last, mtap_ = h_last_ + g_.n_embd, tap_ = o.tap ? o.tap : mtap_, pick_ = o.pick;
     void* h = nullptr;
     if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
@@ -403,13 +402,14 @@ bool Session::init(std::string& err) {
     io_h_ = (int32_t*) h;
     pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
     if (m_.mtp()) {
-        if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
+        if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4 + sizeof(bk::ScreenDraw) + 64, cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";
             return false;
         }
         pinned_.push_back(h);
         ds_.io_h = (int32_t*) h;
         ds_.lp_h = (float*) h + 64;
+        ds_.how_h = (bk::ScreenDraw*) (((uintptr_t) (ds_.lp_h + (size_t) kMaxDrafts * bk::kLogprobStride) + 63) & ~(uintptr_t) 63);
     }
     draws_.init(g_.n_vocab, [this](size_t bytes) {
         bool k = true;
@@ -470,7 +470,7 @@ bool Session::settle(int64_t pos, std::string& err) {
             const float* h = h_last_ + first * g_.n_embd;
             if (!mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err)) return false;
         }
-        cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
+        core::small_copy({{h_last_, mtap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4}}, stream_);
         mtp_next_ = to;
     }
     win_pos_ = pos;

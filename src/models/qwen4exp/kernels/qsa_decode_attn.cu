@@ -33,11 +33,14 @@ static_assert(kShapeCount == 3, "each shape runs a copy of this file's code belo
 // the code once for each width it holds: Flash-Next's copy is the code it always had
 #define Q4_NS q4_flash
 #define Q4_SHAPE kFlash
+#define Q4_KRATER 0
 #include "qsa_decode_attn_body.inc"
 #undef Q4_NS
 #undef Q4_SHAPE
 #define Q4_NS q4_moe
+#undef Q4_KRATER
 #define Q4_SHAPE kMoe
+#define Q4_KRATER 1   // 8 query heads a key head
 #include "qsa_decode_attn_body.inc"
 #undef Q4_NS
 #undef Q4_SHAPE

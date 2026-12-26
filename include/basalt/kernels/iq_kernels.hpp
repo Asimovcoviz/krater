@@ -69,6 +69,7 @@ struct NativeExpertLayout {
     bool gelu = false;
     /// > 0: no gate rows, h = relu(cap * tanh(u / cap))^2. Set via native_expert_gateless().
     float relu2_cap = 0.0f;
+    bool down_by_cols = false;          // the down rows in the column form (mxfp4_col.hpp), a gateless expert's only
 };
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
 /// the peer card, the remote tier) applies it without a signature change.
@@ -107,6 +108,30 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups = 0);
+/// Krater (RX 7900 XTX, HIP): the shared expert's int8 rows (each matrix followed by its row scales) and the routed NVFP4
+/// experts of a window of 1..8 rows in two launches together (krater_moe.cuh).  `g`: the shared gate's logits, `hq`:
+/// n_tok * n_ff / 32 q8_1 blocks of scratch, `gate`/`up`: n_tok * n_ff floats of scratch.  Both read x_q8_1.
+struct KraterShared {
+    const void *w_gate = nullptr, *w_up = nullptr, *w_down = nullptr;
+    float *gate = nullptr, *up = nullptr;
+    const float* g = nullptr;
+    void* hq = nullptr;
+    float* out = nullptr;
+    /// sum != null: also native_moe_combine_multi's result, sum[t] = parts[t][0..k) . weights[t] + out[t] (k experts a row)
+    const float* weights = nullptr;
+    float* sum = nullptr;
+    int n_tok = 0, n_embd = 0, n_ff = 0, k = 0;
+};
+bool krater_moe_ok(const NativeExpertLayout& L, const KraterShared& sh, int64_t cap_groups);
+void krater_moe(const NativeExpertLayout& L, const KraterShared& sh, const unsigned long long* grp_ptr,
+                const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream);
+/// Krater: the NVFP4 experts of a short prompt read (krater_prefill.cuh).  Group g's rows are [grp_start[g], grp_start[g+1]), all
+/// groups' together [row0, row0 + rows); row e reads token ent_tok[e]'s q8_1 activation and writes row e of `out`.
+bool krater_prefill_ok(const NativeExpertLayout& L);
+void krater_prefill_experts(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, int n_groups,
+                            const int32_t* ent_tok, int64_t row0, int64_t rows, int64_t cap_entries, const void* x_q8_1,
+                            void* scratch, float* out, void* stream);
 /// native_expert_grouped with the SwiGLU limited: gate capped above at `swiglu_limit`, up clamped to
 /// [-swiglu_limit, swiglu_limit] before the product.  Everything else is the same launches.
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,

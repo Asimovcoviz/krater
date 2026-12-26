@@ -1,9 +1,14 @@
 // src/models/mistral5/kernels/sdsa.cu - the sparse MQA (basalt/models/mistral5/kernels.hpp): cache rows, the FP8
 // indexer's scores and top-k, and the attention over the chosen keys. A row's work is split by its own key count only, so
 // its bits do not depend on the rows beside it.
+#include "basalt/core/code_unit.hpp"
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "sdsa_attend.cuh"
+#if defined(BASALT_BACKEND_HIP)
+#include "sdsa_attend_mx.cuh"
+#endif
 #include "sdsa_topk.cuh"
 
 #include <cuda_fp8.h>
@@ -366,6 +371,111 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kern
     idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
+#if defined(__HIPCC__)
+// Krater: the scores on the matrix units of gfx11 (WMMA), for every row count, so a row's bits do not depend on the rows
+// beside it. E4M3 codes times 2^-8 are F16 values exactly, the rows' codes are F16 values as they are; the products
+// gather in FP32. A block: AT tiles of 4 rows x 4 heads held in LDS, a warp's key tiles (16 keys) straight from the cache
+// into registers. Row a of a tile is head (a >> 1) & 3 of query row (a & 1) * 2 + (a >> 3), so that a lane holds every head of its two rows:
+// the heads' sum needs no other lane.
+constexpr int kWmWarps = 4, kWmKeyTiles = 4, kWmKeys = kWmWarps * kWmKeyTiles * 16;
+__device__ __forceinline__ uint32_t e4m3x2_as_f16x2(uint32_t word, uint32_t sel) {   // times 2^-8
+    const uint32_t p = __builtin_amdgcn_perm(0u, word, sel);
+    return (p & 0x80008000u) | ((p >> 1) & 0x3F803F80u);
+}
+template <int AT>
+__global__ void __launch_bounds__(kWmWarps * 32, 4) idx_scores_wmma_kernel(
+    const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
+    const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    using wmma_v16f16 = _Float16 __attribute__((ext_vector_type(16)));
+    using wmma_v8f32 = float __attribute__((ext_vector_type(8)));
+    constexpr int R = AT * 4;
+    const int r0 = blockIdx.y * R, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, col = lane & 15, half = lane >> 4;
+    const int64_t key0 = (int64_t) blockIdx.x * kWmKeys;
+    __shared__ __align__(16) uint4 sa[AT * 16][16];
+    __shared__ __align__(16) float4 sw[R];
+    __shared__ int sn[R];
+    __shared__ int s_n;
+    if (tid < R) {
+        const int r = r0 + tid;
+        const bool live = r < rows && pos[r < rows ? r : 0] + 1 > top_k;
+        sn[tid] = live ? pos[r] + 1 : 0;
+        sw[tid] = live ? *reinterpret_cast<const float4*>(qw + (size_t) r * kIdxHeads) : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int n = 0;
+        for (int i = 0; i < R; ++i) n = max(n, sn[i]);
+        s_n = n;
+    }
+    __syncthreads();
+    const int n_max = s_n;
+    if (key0 >= n_max) return;
+    for (int i = tid; i < AT * 16 * 16; i += kWmWarps * 32) {
+        const int a = i >> 4, c = i & 15, t = a & 15;
+        const int r = r0 + (a >> 4) * 4 + (t & 1) * 2 + (t >> 3), h = (t >> 1) & 3;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (r < rows) {
+            const float4* q = reinterpret_cast<const float4*>(qf + ((size_t) r * kIdxHeads + h) * kIdxDim + 8 * c);
+            const float4 x = q[0], y = q[1];
+            using v8 = _Float16 __attribute__((ext_vector_type(8)));
+            const v8 f = {(_Float16) x.x, (_Float16) x.y, (_Float16) x.z, (_Float16) x.w, (_Float16) y.x, (_Float16) y.y, (_Float16) y.z, (_Float16) y.w};
+            __builtin_memcpy(&v, &f, 16);
+        }
+        sa[a][c ^ t] = v;
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int j = 0; j < kWmKeyTiles; ++j) {
+        const int64_t kb = key0 + (warp * kWmKeyTiles + j) * 16;
+        if (kb >= n_max) break;
+        int ac = col;   // opaque: else the compiler keeps the rows' tiles in registers across the key tiles and spills
+        asm volatile("" : "+v"(ac));
+        const int64_t key = kb + col;
+        const uint32_t* kp = reinterpret_cast<const uint32_t*>(idx + (size_t) min(key, (int64_t) n_max - 1) * cs);
+        const uint32_t on = key < n_max ? 0xffffffffu : 0u;
+        uint4 raw[kIdxDim / 16];
+#pragma unroll
+        for (int k = 0; k < kIdxDim / 16; ++k) raw[k] = make_uint4(kp[4 * k], kp[4 * k + 1], kp[4 * k + 2], kp[4 * k + 3]);
+        const float sk = reinterpret_cast<const float*>(kp)[kIdxDim / 4] * 256.0f;
+        wmma_v8f32 acc[AT];
+#pragma unroll
+        for (int at = 0; at < AT; ++at) acc[at] = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int k = 0; k < kIdxDim / 16; ++k) {
+            const uint32_t w[4] = {raw[k].x & on, raw[k].y & on, raw[k].z & on, raw[k].w & on};
+            uint32_t bw[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) bw[2 * i] = e4m3x2_as_f16x2(w[i], 0x010C000Cu), bw[2 * i + 1] = e4m3x2_as_f16x2(w[i], 0x030C020Cu);
+            wmma_v16f16 b;
+            __builtin_memcpy(&b, bw, 32);
+#pragma unroll
+            for (int at = 0; at < AT; ++at) {
+                const uint4 av[2] = {sa[at * 16 + ac][(2 * k) ^ ac], sa[at * 16 + ac][(2 * k + 1) ^ ac]};
+                wmma_v16f16 a;
+                __builtin_memcpy(&a, av, 32);
+                acc[at] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[at]);
+                if (at & 1) __builtin_amdgcn_sched_barrier(0);   // keeps the LDS loads beside their products: no spilled registers
+            }
+            __builtin_amdgcn_sched_barrier(0);
+        }
+#pragma unroll
+        for (int at = 0; at < AT; ++at) asm volatile("" : "+v"(acc[at]));   // done here: the compiler would sink the products behind the stores
+#pragma unroll
+        for (int at = 0; at < AT; ++at)
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                const int lr = at * 4 + half * 2 + q;
+                const float4 w = sw[lr];
+                const float v = (w.x * fmaxf(acc[at][4 * q], 0.f) + w.y * fmaxf(acc[at][4 * q + 1], 0.f)) +
+                                (w.z * fmaxf(acc[at][4 * q + 2], 0.f) + w.w * fmaxf(acc[at][4 * q + 3], 0.f));
+                if (key < sn[lr]) scores[(size_t) (r0 + lr) * ld + key] = v * sk;
+            }
+    }
+#endif
+}
+#endif
+
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(kTopThreads) idx_topk_reg8k_kernel(const float* __restrict__ scores, int64_t ld,
@@ -588,6 +698,13 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
         const dim3 agrid((unsigned) chunks, (unsigned) n);
+#if defined(BASALT_BACKEND_HIP)
+        if (attend_mx(c.fmt, heads))
+            bk::launch_pdl(c.fmt == KvFmt::Bf16 ? attend_mx_kernel<KvFmt::Bf16, 1, false> : attend_mx_kernel<KvFmt::Fp8, 1, false>,
+                           agrid, dim3(64), 0, st, q, ld_q, pos, sel, top_k, scale, c.kv, row_kv, cs, chunks, parts, outs,
+                           (float*) nullptr, r0);
+        else
+#endif
         switch (c.fmt) {
             case KvFmt::Fp8:
                 bk::launch_pdl(attend_kernel<KvFmt::Fp8>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
@@ -634,6 +751,19 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores: the indexer has 4 heads");
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = idx_stride(c);
+#if defined(__HIPCC__)
+    if (basalt::gpu::has_gfx11_wmma()) {
+        const auto go = [&](auto kernel, int per) {
+            bk::launch_pdl(kernel, dim3((unsigned) ((max_keys + kWmKeys - 1) / kWmKeys), (unsigned) ((rows + per - 1) / per)),
+                           dim3(kWmWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores, ld);
+        };
+        if (rows <= 4) go(idx_scores_wmma_kernel<1>, 4);
+        else if (rows <= 8) go(idx_scores_wmma_kernel<2>, 8);
+        else go(idx_scores_wmma_kernel<4>, 16);
+        check("idx_scores");
+        return;
+    }
+#endif
     if (rows <= 8) {
         const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys),
                         (unsigned) ((rows + kDecScoreRows - 1) / kDecScoreRows));
@@ -713,6 +843,15 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend_rows: too many heads");
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = kv_stride(c);
+#if defined(BASALT_BACKEND_HIP)
+    if (attend_mx(c.fmt, heads) && c.fmt == KvFmt::Fp8) {   // the drafter's rows (BF16) are read in windows only
+        constexpr int kPairs = 4;
+        attend_mx_kernel<KvFmt::Fp8, kPairs, true><<<(unsigned) rows, kPairs * 64, 0, st>>>(q, ld_q, pos, sel, top_k, scale, c.kv, nullptr, cs, 1,
+                                                                                nullptr, nullptr, out, 0);
+        check("sdsa_attend_rows");
+        return;
+    }
+#endif
     switch (c.fmt) {
         case KvFmt::Fp8:
             attend_rows_kernel<KvFmt::Fp8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
@@ -745,3 +884,5 @@ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const in
 }
 
 }  // namespace basalt::models::mistral5
+
+BASALT_CODE_UNIT(sdsa)

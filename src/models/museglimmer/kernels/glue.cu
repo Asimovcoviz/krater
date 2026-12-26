@@ -246,6 +246,12 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
         }
 }
 
+// rows' positions pos .. pos + n - 1 as [n][3], every axis the same
+__global__ void fill_positions_kernel(int32_t* __restrict__ d, int n, int32_t pos) {
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n * 3) d[i] = pos + i / 3;
+}
+
 __global__ void softcap_kernel(const float* __restrict__ in, int64_t ld_in, int64_t n, float mult, float cap, float* __restrict__ out) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
@@ -290,6 +296,12 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
     if (width > kEndHeld * kEndThreads) throw std::invalid_argument("museglimmer ffn_end: a row wider than 8192");
     bk::launch_pdl(ffn_end_kernel, dim3((unsigned) rows), dim3(kEndThreads), 0, (cudaStream_t) stream, f, width);
     check("ffn_end");
+}
+
+void fill_positions(int32_t* d, int n, int64_t pos, void* stream) {
+    if (n <= 0) return;
+    bk::launch_pdl(fill_positions_kernel, dim3((unsigned) (n * 3 + 127) / 128), dim3(128), 0, (cudaStream_t) stream, d, n, (int32_t) pos);
+    check("fill_positions");
 }
 
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream) {

@@ -1,6 +1,7 @@
 // Row norms: a weighted RMSNorm over one fp32 row per block, and the same norm fused behind the
 // hyper-connection collapse (hc_pre), so the collapsed row never makes a round trip through memory before it is
 // normalised.
+#include "basalt/core/code_unit.hpp"
 #include "basalt/kernels/row_norm.hpp"
 
 #include "basalt/kernels/mhc.hpp"
@@ -209,3 +210,5 @@ void layernorm_affine_rows(const float* x, const float* w, const float* b, int n
 }
 
 }  // namespace basalt::kernels
+
+BASALT_CODE_UNIT(row_norm)

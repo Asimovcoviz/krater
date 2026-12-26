@@ -22,7 +22,17 @@ constexpr int kTile = 128;                // values (and bytes) a tile
 // Contiguous upper/lower nibble planes per row (1024 B each) to avoid 128 B cache-line overfetch during screen.
 __host__ __device__ constexpr int hi4_at(int b) { return 16 * b; }
 __host__ __device__ constexpr int lo4_at(int b) { return 1024 + 16 * b; }
+__device__ __forceinline__ int hi4_at(int b, int64_t) { return hi4_at(b); }
+__device__ __forceinline__ int lo4_at(int b, int64_t) { return lo4_at(b); }
+#elif defined(BASALT_HIP_GFX11)
+// Krater (RX 7900 XTX): each nibble plane is 1 KB in one piece, and odd rows hold theirs in the other order. The card
+// spreads its channels over 2 KB, so a screen that read the same half of every row would use half of them (557 us
+// instead of 268 us for 254 MB).
+__device__ __forceinline__ int hi4_at(int b, int64_t row) { return 16 * b + (int) (row & 1) * 1024; }
+__device__ __forceinline__ int lo4_at(int b, int64_t row) { return 16 * b + (int) (~row & 1) * 1024; }
 #else
+__host__ __device__ __forceinline__ int hi4_at(int b, int64_t) { return kTile * (b / 4) + 16 * (b % 4); }
+__host__ __device__ __forceinline__ int lo4_at(int b, int64_t) { return kTile * (b / 4) + 64 + 16 * (b % 4); }
 __host__ __device__ constexpr int hi4_at(int b) { return kTile * (b / 4) + 16 * (b % 4); }
 __host__ __device__ constexpr int lo4_at(int b) { return kTile * (b / 4) + 64 + 16 * (b % 4); }
 #endif

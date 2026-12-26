@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -51,11 +52,13 @@ public:
     uint64_t region_bytes() const;
 
     /// A picture file's prompt block rows [block_rows][text width]: the [IMG] rows the encoder's, the [IMG_BREAK] and
-    /// [IMG_END] rows `brk` and `end` (those tokens' embeddings).
+    /// [IMG_END] rows `brk` and `end` (those tokens' embeddings). `more_room` is asked once when the driver puts the work
+    /// buffers into host memory (Windows, eight times slower): it frees card memory, false when it has none to free.
     bool encode(const uint8_t* data, size_t bytes, const float* brk, const float* end, std::vector<float>& rows, int& n_rows,
-                std::string& err);
+                std::string& err, const std::function<bool()>& more_room = {});
     /// The encoder's rows of a planar picture at a plan's size ([rows * cols][text width], cells in raster order).
-    bool run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& rows, std::string& err);
+    bool run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& rows, std::string& err,
+             const std::function<bool()>& more_room = {});
 
 private:
     struct Impl;

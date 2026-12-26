@@ -1,5 +1,7 @@
+#include <cstdlib>
 // src/models/qwen4exp/serve/slots.cpp - what a slot's session asks of the engine: its state, cells, running state, prompt
 // reads and the facts the shared server reports.
+#include "basalt/core/krater_pp.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/serve/kv_line.hpp"
@@ -651,7 +653,9 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     // a short part (the new message of a chat that continues from a checkpoint, the assistant header) goes through the verify
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
-    const bool window = self != nullptr && !has_mixed_images && r.n_tokens <= o.short_read &&
+    basalt::core::pp::begin();
+    static const int64_t short_env = [] { const char* v = std::getenv("BASALT_KRATER_SHORT"); return v ? (int64_t) std::atoll(v) : (int64_t) -1; }();
+    const bool window = self != nullptr && !has_mixed_images && r.n_tokens <= (short_env >= 0 ? short_env : std::min<int64_t>(o.short_read, 24)) &&
                         read_windows_ok(r.pos, r.pos + r.n_tokens);
     if (!mrope_host.empty() && vis_slot[(size_t) b].range != 0 &&
         !vis_ensure(b, r.pos + r.n_tokens, window, e)) {
@@ -683,6 +687,8 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     sp.should_stop = nullptr;
     read_no_split_ = false;
     committed = ok;
+    basalt::core::pp::mark(window ? "windows" : "read_end");
+    basalt::core::pp::dump((long long) r.n_tokens);
     claim_guard.set_keep(ok);   // a completed read's claim stays for read_finish; a failed read rolls it back
     return ok ? 0 : 1;
 }
@@ -755,7 +761,10 @@ bool Engine::read_pause(std::string& e) {
 
 bool Engine::read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e) {
     PromptRead rd(*this, nullptr, nullptr, 0);
+    basalt::core::pp::begin();
     const bool ok = rd.finish(hist, e, release_own);
+    basalt::core::pp::mark("loan_back");
+    basalt::core::pp::dump(0);
     sp.set_session(ss);
     for (auto& st : stages) st->sp.set_session(st->ss);
     if (mtp_on) mtp.set_ple_session(&ss);

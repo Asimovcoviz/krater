@@ -209,6 +209,8 @@ private:
         void* own = nullptr;             // the buffers of a read beside decoding slots, null when the card had no room
         uint64_t own_bytes = 0;          // the bytes `own` holds
         bool own_now = false;            // the prompt path's layout sits in `own` now
+        bool own_small = false;          // Krater: `own` is the short reads' small region, kept between requests
+        int own_retry = 0;               // Krater: short reads until that region is tried again (it was not in VRAM)
     };
     std::vector<PfPart> pf_parts{};
     // The worker feeds copies; the serving thread alone publishes residency.
@@ -377,6 +379,9 @@ private:
     bool vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e);
     /// Fill and upload [min(dirty_from, uploaded_to), need_end) of slot b's M-RoPE range.
     bool vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& e);
+    // Krater: a window that reads prompt rows past the chunks (read_windows) while the slot still rotates by a picture's own
+    // position rows: they are filled up to the window's end first.
+    bool vis_window(int b, int64_t need_end, std::string& e);
     void vis_select(int b);            ///< the prompt path reads the table rows of slot b (the current device and every stage's)
     void vis_unselect();
     /// Moves every device's table pointer by `off` rows: the body of vis_select/vis_unselect, and the way the drafter's

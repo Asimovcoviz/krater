@@ -18,7 +18,9 @@
 namespace basalt::models::mistral5 {
 
 namespace {
-constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
+// a conversation image of this model's cells: the range's bytes as they lie. fp8 and int8 rows are equally long, so each
+// format has its own mark (0x4d35 was both, with fp8 the default).
+int cell_format(KvFmt f) { return f == KvFmt::Fp8 ? 0x4d35 : 0x4d38; }
 }
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
@@ -184,7 +186,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     win_pos_ = pos;
     win_rows_ = 0;
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
-    head_rows_ = 0;
+    head_rows_ = 0, ds_.pos = -1, ds_.drawn = false;
     stale_ = false;
     return {};
 }
@@ -194,7 +196,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
     core::ConversationKv k;
-    k.format = kCellFormat;
+    k.format = cell_format(m_.kv_fmt());
     k.page_size = 1;
     k.cells = positions;
     k.head_dim = cs_;
@@ -209,7 +211,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
-    if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells != positions || kv[0].head_dim != cs_ ||
+    if (kv.size() != 1 || kv[0].format != cell_format(m_.kv_fmt()) || kv[0].cells != positions || kv[0].head_dim != cs_ ||
         kv[0].k.size() < (size_t) positions * (size_t) cs_)
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;

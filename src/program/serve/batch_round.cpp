@@ -1,10 +1,12 @@
 // src/program/serve/batch_round.cpp - the batch slots' rounds, for every model (docs/architecture/batching.md): each active slot's
 // window, the rows the windows share, the groups that run as one batch through the model's sessions, then each slot's
 // accepted drafts, grammar, logprobs, tokens out and next drafts.
+#include <array>
 #include "batch_plan.hpp"
 #include "logprobs.hpp"
 #include "state.hpp"
 
+#include "basalt/core/card_alive.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/trace.hpp"
 #include "basalt/core/window_clock.hpp"
@@ -13,6 +15,7 @@
 #include "basalt/protocol.hpp"
 
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 
 namespace basalt::program::serve {
@@ -56,6 +59,55 @@ struct SlotWin {
     basalt::core::WindowParts parts{};
 };
 
+// Measurement only (off without the variables).  BASALT_KRATER_REC=FILE appends every finished slot's tokens.
+// BASALT_KRATER_FIX=FILE holds such sequences: a slot that starts with one's prompt is led along it one token a window,
+// and FILE.log takes what each window's drafts were worth there, so two drafters are judged at the same places.
+namespace {
+FILE* krater_file(const char* var, const char* tail, const char* mode) {
+    const char* v = std::getenv(var);
+    return v != nullptr && *v != '\0' ? basalt::platform::open_file_utf8(std::string(v) + tail, mode) : nullptr;
+}
+const std::vector<std::vector<int32_t>>& krater_fixed() {
+    static const std::vector<std::vector<int32_t>> all = [] {
+        std::vector<std::vector<int32_t>> r;
+        if (FILE* f = krater_file("BASALT_KRATER_FIX", "", "rb")) {
+            int32_t head[2];   // tokens, of which the prompt
+            while (std::fread(head, 4, 2, f) == 2 && head[0] > 0) {
+                std::vector<int32_t> v((size_t) head[0]);
+                if (std::fread(v.data(), 4, v.size(), f) != v.size()) break;
+                r.push_back(std::move(v));
+            }
+            std::fclose(f);
+        }
+        return r;
+    }();
+    return all;
+}
+// BASALT_KRATER_PQ beside it (the model records both sides' probabilities): every window verifies the drafter's whole chain.
+bool krater_whole() {
+    static const bool on = std::getenv("BASALT_KRATER_PQ") != nullptr && !krater_fixed().empty();
+    return on;
+}
+// the recorded token after position p of the sequence that starts with `ids` (the tokens before p); -1: none
+int32_t krater_fixed_next(const std::vector<int32_t>& ids, int64_t p) {
+    static size_t last = 0;
+    const auto& all = krater_fixed();
+    if (all.empty() || (int64_t) ids.size() != p) return -1;
+    for (size_t k = 0; k < all.size(); ++k) {
+        const auto& v = all[(last + k) % all.size()];
+        // the token at p is drawn before the slot starts and may differ: the last 64 tokens before the reply decide
+        if ((int64_t) v.size() <= p + 1) continue;
+        size_t same = 0;
+        const size_t look = std::min<size_t>(ids.size(), 4096);
+        for (size_t i = ids.size() - look; i < ids.size(); ++i) same += ids[i] == v[i];
+        if (same + 1 < look) continue;
+        last = (last + k) % all.size();
+        return v[(size_t) p + 1];
+    }
+    return -1;
+}
+}   // namespace
+
 // The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, as its drafter's
 // own length rule keeps, or in a confident window as many as the limit).
 void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
@@ -80,21 +132,49 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.next_token = &w.out[(size_t) w.T - 1];
         return;
     }
+    if (!krater_fixed().empty() && sl.n_dr > 7) {   // a wider block's drafts, those past the window too (BASALT_KRATER_BLOCK)
+        static FILE* const f = krater_file("BASALT_KRATER_FIX", ".block", "ab");
+        int32_t r[32] = {(int32_t) sl.p, sl.n_dr};
+        for (int i = 0; i < 15 && i < sl.n_dr; ++i) { r[2 + i] = sl.dr[i]; std::memcpy(&r[17 + i], &sl.dprob[i], 4); }
+        if (f != nullptr) std::fwrite(r, 4, 32, f);
+    }
     const int own_limit = s.window_limit(sl.p);
-    const int most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
+    const int most = (int) std::min<int64_t>({(int64_t) s.max_copy_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
                                               own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
-    w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
+    const basalt::kernels::SamplerParams& dsp = slot_sampling[(size_t) b];
+    // the drafts are draws, verified against their probabilities: what a window holds must not depend on a draw it leaves
+    // unverified, or the reply no longer follows the target's distribution (session_engine.cpp draft_window, lookup_window)
+    const bool drawn = sl.n_dr > 0 && !is_tree && s.draws_drafts() && dsp.draw_drafts && !dsp.greedy && dsp.temperature > 0.0f;
+    w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1
+                               : drawn ? bpolicy->window_drawn(sl.dprob, sl.n_dr, s.max_window() - 1) : bpolicy->window(sl.dprob, sl.n_dr), most));
+    if (krater_whole()) w.T = std::max(1, std::min(sl.n_dr + 1, most)), sl.sfx.reset();
     w.from_sfx = false;
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
+    int copied_own = 0;   // a lookup window's first tokens that are also the drafter's draws
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int k = sl.sfx->propose(most - 1, sl.sbuf);
         w.match = sl.sfx->last_match();
+        if (drawn && k > 0) {
+            const bool sure = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && sl.dprob[0] < 0.85f;
+            if (sure || sl.sbuf[0] == sl.dr[0]) {
+                std::array<float, 64> c;
+                const int n = std::min({std::max(sl.n_dr, s.max_window() - 1), most - 1, (int) c.size()});   // not the chain's own length: later draws set it
+                c.fill(sure || sl.n_dr < 2 ? sl.dprob[0] : sl.dprob[1]);
+                c[0] = sl.dprob[0];
+                const basalt::spec::DraftPolicy::Pick pk = bpolicy->choose_window(c.data(), n, k, w.match);
+                if (pk.lookup) {
+                    copied_own = !sure && w.T > 1 ? 1 : 0;
+                    w.T = std::min(pk.t, most);
+                    w.from_sfx = true;
+                }
+            }
+        }
         const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
-        if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
+        if (!drawn && k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
             const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
                                                            : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
             if (pk.lookup) {
@@ -124,8 +204,20 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             }
         }
         // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
+        // LOCAL PATCH (Krater): a drawn draft the grammar refuses stays as the window's last row. Dropping it unverified would
+        // make the window depend on the draw's value: the accepted or residual pick is drawn again under the mask instead.
+        const int own_draws = !drawn ? 0 : w.from_sfx ? copied_own : n_in;
+        std::array<int32_t, basalt::spec::DraftPolicy::kMaxT> draws;
+        std::copy(w.win.begin() + 1, w.win.begin() + 1 + own_draws, draws.begin());
         const auto gr = sl.guard->refine_drafts(w.win.data() + 1, n_in, cap, s.copy_drafts(), allow_extend, false, max_extend_kept);
-        if (gr.pruned || gr.added) {
+        if (gr.kept < own_draws) {
+            std::copy(draws.begin(), draws.begin() + own_draws, w.win.begin() + 1);
+            if (gr.kept + 1 < n_in) {
+                T = w.T = gr.kept + 2;
+                w.from_grammar = true;
+                if (!w.from_sfx) w.n_neural = gr.kept + 1;
+            }
+        } else if (gr.pruned || gr.added) {
             T = w.T = gr.n + 1;
             w.from_grammar = true;
             grammar_added = gr.added;
@@ -143,6 +235,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
     w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
+    w.d.drawn_rows = w.from_sfx && T > 1 ? copied_own : 0;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);
         basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
@@ -209,6 +302,24 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     int a = 0;
     if (w.tree_acc >= 0) a = w.tree_acc;
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+    if (!krater_fixed().empty()) {
+        if (const int32_t next = krater_fixed_next(sl.ids, sl.p); next >= 0) {
+            sl.sfx.reset();   // the drafter's own windows only
+            static FILE* const f = krater_file("BASALT_KRATER_FIX", ".log", "ab");
+            if (f != nullptr) {
+                int32_t r[26] = {(int32_t) sl.p, T, a, w.from_sfx ? 1 : 0};
+                for (int i = 0; i < 7; ++i) {
+                    r[4 + i] = i < T - 1 ? win_[(size_t) i + 1] : -1;
+                    const float c = i < T - 1 ? w.chance[i] : 0.0f;
+                    std::memcpy(&r[11 + i], &c, 4);
+                }
+                for (int i = 0; i < 8; ++i) r[18 + i] = i < T ? out_[(size_t) i] : -1;
+                std::fwrite(r, 4, 26, f);
+            }
+            out_[0] = next;
+            a = 0;
+        }
+    }
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
     if (sl.script_guard.on && script_vocab) {
@@ -242,7 +353,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                                        ? g_bias_ptr->data()
                                        : nullptr;
         const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
-        const bool cont_ok = w.tree_acc < 0 && (!w.d.drawn_drafts || sp.greedy || sp.temperature <= 0.0f);
+        const bool cont_ok = w.tree_acc < 0 && ((!w.d.drawn_drafts && w.d.drawn_rows == 0) || sp.greedy || sp.temperature <= 0.0f);
         int scan_from = 0;
         bool first_scan = true;
         while (scan_from <= a) {
@@ -340,7 +451,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     if (w.want > 0 && sl.sfx && lone_round) {
         const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
         const int m = sl.sfx->last_match();
-        if (m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && k >= basalt::spec::SuffixDrafter::LONG_ORDER && bpolicy->lookup_rate(m) >= 0.90)
+        if (m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && k >= std::min((int) basalt::spec::SuffixDrafter::LONG_ORDER, s.max_window() - 1) && bpolicy->lookup_rate(m) >= 0.90)
             w.want = 0;
     }
     w.drafting = false;
@@ -415,8 +526,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     }
     basalt::core::progress_beat();
     if (w.drafting) {
-        const int max_n = std::min(s.max_window() - 1, (int) std::size(sl.dr));
-        const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m); };
+        const int max_n = std::min(krater_fixed().empty() ? s.max_window() - 1 : 15, (int) std::size(sl.dr));
+        const auto need = [&](const float* c, int j, int m) { return krater_whole() || (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m); };
         const Clock::time_point draft0 = Clock::now();
         if (const basalt::model::Result r = s.draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need); !r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
@@ -424,7 +535,10 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         }
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
-        if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
+        // (never behind draws: their length would hang on what was drawn, and the added rows have no probabilities to verify against)
+        const basalt::kernels::SamplerParams& hsp = slot_sampling[(size_t) b];
+        const bool draws = s.draws_drafts() && hsp.draw_drafts && !hsp.greedy && hsp.temperature > 0.0f && !(sl.n_dr > 0 && sl.dprob[0] > 1.5f);
+        if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n && !draws) {
             double joint = 1.0;
             for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
             if (joint >= 0.60) {
@@ -451,6 +565,9 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             else if (w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
         }
     } else {
+        // LOCAL PATCH (Krater): a copied window whose next one is copied too also says how reliable its match length is
+        // (no time: the drafter's pass is missing from it)
+        if (w.solo && w.from_sfx && !w.from_grammar && fin == nullptr && !w.reading) bpolicy->observe(true, T, a, w.match, 0.0);
         sl.n_dr = 0;   // drafts are the next window's only: a round that drafted nothing leaves none behind
     }
     if (!basalt::core::diagnostics().draft_log.empty()) {
@@ -475,6 +592,13 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
 
 void Runtime::end_slot(int b, const char* fin) {
     BSlot& sl = bs[(size_t) b];
+    if (FILE* f = krater_file("BASALT_KRATER_REC", "", "ab")) {
+        const int32_t n = (int32_t) sl.ids.size() + 1, head[2] = {n, (int32_t) (n - sl.drawn0 - sl.produced)};
+        std::fwrite(head, 4, 2, f);
+        std::fwrite(sl.ids.data(), 4, sl.ids.size(), f);
+        std::fwrite(&sl.x, 4, 1, f);
+        std::fclose(f);
+    }
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
     // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot
@@ -1051,6 +1175,7 @@ bool Runtime::batch_round() {
                 {
                     const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
                     if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
+                    basalt::core::card_alive();
                 }
                 w.tw1 = Clock::now();
                 if (w.have_parts) slot_session(b).window_parts(wp1);   // while the window is still owned: the parts are this thread's own
@@ -1187,6 +1312,7 @@ bool Runtime::batch_round() {
                     if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
                 }
             }
+            basalt::core::card_alive();
             tw1 = Clock::now();
             if (have_parts) ss[0]->window_parts(wp1);   // while the window is still owned: the parts are this thread's own
         }

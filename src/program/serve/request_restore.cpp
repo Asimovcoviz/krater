@@ -19,31 +19,35 @@ bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<Img
 // can continue (the live one, or an idle slot's) holds ids that spell exactly the bytes of the prompt's next tokens,
 // ending on a prompt token boundary, the held ids stand for those tokens: the request continues them instead of
 // reading the reply again from a checkpoint (and leaving a copy of the conversation behind in another slot).
-// Pictures inside the respelled span cannot be matched; ones after its end stay in the prompt tail.
+// Pictures in the held conversation have to be the prompt's own, in the same order; ones after its end move with the
+// prompt's tail (respell_media).
 void Request::respell_prompt() {
-    if (geni || ppl != nullptr || !runtime_.text_tokenizer_note.empty()) return;
+    if (ppl != nullptr || !runtime_.text_tokenizer_note.empty()) return;
     const auto bytes = [this](int32_t id) { return runtime_.token_bytes(id); };
     const std::vector<int32_t>* best = nullptr;
     HeldMeet meet;
     int from_slot = -1;
-    const auto offer = [&](const std::vector<int32_t>& held, int slot) {
+    std::vector<ImgKey> media, moved;
+    const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& held_imgs, int slot) {
         if ((int64_t) held.size() <= meet.held) return;
         const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes);
-        if (m.held > 0) {
+        if (m.held > 0 && respell_media(m, held_imgs, runtime_.req_imgs, moved)) {
             best = &held;
             meet = m;
+            media = moved;
             from_slot = slot;
         }
     };
-    if (runtime_.live_ok && runtime_.live_imgs.empty()) offer(runtime_.live, own_slot);
+    if (runtime_.live_ok) offer(runtime_.live, runtime_.live_imgs, own_slot);
     if (!in_slot && runtime_.slots_share_cells())
         for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
             const BSlot& sl = runtime_.bs[(size_t) b];
-            if (b != own_slot && !sl.active && sl.cached && sl.cvec == want_cvec && sl.imgs.empty()) offer(sl.ids, b);
+            if (b != own_slot && !sl.active && sl.cached && sl.cvec == want_cvec) offer(sl.ids, sl.imgs, b);
         }
-    if (best == nullptr) return;
-    const int64_t first_image = runtime_.req_imgs.empty() ? -1 : runtime_.req_imgs.front().start;
-    if (!respell_before_media(meet, first_image)) return;
+    if (best == nullptr || !meet.respelled()) return;
+    // a held conversation that stopped inside a picture's pads: the rest of its rows cannot be read on their own
+    if (!media.empty() && ids32[(size_t) meet.resume] == ids32[(size_t) meet.resume - 1] &&
+        bytes(ids32[(size_t) meet.resume]).empty()) return;
     const int64_t grown = meet.held + n - meet.resume;
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     if (!respell_fits(grown, n, runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new, ctx)) return;
@@ -51,6 +55,8 @@ void Request::respell_prompt() {
     splice_held(best->data(), meet, ids32.data(), n, ids);
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
     runtime_.cur = ids;
+    runtime_.req_imgs = std::move(media);
+    media_moved();
     basalt::log::info("basalt serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
                       "(%+lld tokens)", from_slot < 0 ? "the live conversation" : ("slot " + std::to_string(from_slot)).c_str(),
                       (long long) from, (long long) (grown - n));

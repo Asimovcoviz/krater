@@ -145,6 +145,9 @@ struct DecodeRequest {
     /// Rows 1 .. n_tokens-1 are the drafts the session's own drafter left last (draft_end), in order. A sampled window may
     /// then keep each by the drafter's proposal (speculative sampling) instead of comparing it with its own draw.
     bool drawn_drafts = false;
+    /// A window of copied drafts whose first `drawn_rows` tokens are also the model's own draws (prompt lookup that agrees with
+    /// the drafter's sampled token): those rows are verified against the draws' probabilities, the rest as plain copies.
+    int drawn_rows = 0;
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
@@ -319,6 +322,9 @@ public:
     virtual Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) { (void) row; (void) allow_mask; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
     /// The rows a decode window may hold; 1 when the session drafts nothing.
     virtual int max_window() const { return 1; }
+    /// Krater: the rows a window of copied text (prompt lookup) may hold; at least max_window(), the drafter's own. A long
+    /// match is kept for many tokens where the drafter's chain has long ended, so the wider window pays there alone.
+    virtual int max_copy_window() const { return max_window(); }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
     virtual int max_verify_window() const { return max_window(); }
@@ -340,6 +346,9 @@ public:
     /// drafts `chance[0..n)` (one plus the drafts it keeps); the draft policy then only weighs a lookup proposal against
     /// them. 0: the policy picks the length from the drafts' stated chances.
     virtual int own_window(const float* chance, int n) const { (void) chance; (void) n; return 0; }
+    /// Whether the drafts are draws when the request allows it (SamplerParams::draw_drafts), verified against their own
+    /// probabilities. false: always the drafter's likeliest token, and a window's length may follow the drafts (Krater).
+    virtual bool draws_drafts() const { return true; }
     /// Whether the engine may fill a window with host-supplied drafts (prompt-lookup via CommonOptions::suffix_draft,
     /// or grammar-forced continuations via Guard::refine_drafts) in place of or after the drafter's: any window's rows
     /// are verified the same way, so only speed changes. Sessions returning false receive grammar draft pruning only

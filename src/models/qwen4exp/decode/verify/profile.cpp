@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstdio>
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -23,9 +25,9 @@ std::string Verifier::profile_report() {
     if (!prof_on_ || prof_windows_ == 0) return std::string();
     static const char* names[kProfPer] = {"-", "hc-read0", "q8+qkv/q-idx gemv", "conv", "ab", "z", "rec", "q8+kv-idx",
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
-                                          "attention", "gate", "", "out-proj", "hc-read1+router", "shared+quant",
+                                          "attention", "gate", "draw", "out-proj", "hc-read1+router", "shared+quant",
                                           "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
-                                          "(gap)", "head", "  hc0 norm", "  hc0 down", "  hc0 up", "", "", ""};
+                                          "(gap)", "head", "  hc0 norm", "  hc0 down", "  hc0 up", "head read+quant", "head product", "head argmax"};
     std::string out;
     char b[80];
     double total = 0;
@@ -74,6 +76,86 @@ std::string Verifier::profile_report() {
 DecodeGaps& decode_gaps() {
     static DecodeGaps g;
     return g;
+}
+
+int KraterTime::mode() {
+    static const int m = [] { const char* v = std::getenv("BASALT_KRATER_TIME"); return v != nullptr ? std::atoi(v) : 0; }();
+    return m;
+}
+
+static std::vector<float> kr_host[5];
+int KraterTime::rows = 0;
+void KraterTime::host(int k) {
+    if (mode() == 0) return;
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    kr_host[k].push_back(std::chrono::duration<float, std::milli>(now - last).count());
+    last = now;
+}
+
+void KraterTime::stamp(Kind k, cudaStream_t s) {
+    if (mode() == 0) return;
+    constexpr int N = 500;
+    static unsigned long long* b = nullptr;
+    static int w = -1;
+    static int rn[N + 2] = {};
+    if (b == nullptr) {
+        if (cudaMallocHost((void**) &b, (N + 1) * kKinds * sizeof(unsigned long long)) != cudaSuccess) return;
+        std::fill(b, b + (N + 1) * kKinds, 0ull);
+    }
+    if (k == kWindow && ++w == N + 1) {
+        cudaDeviceSynchronize();
+        std::vector<double> v[6], bw[9], br[9];
+        for (int i = 0; i < N; ++i) {
+            const unsigned long long* a = b + i * kKinds;
+            const unsigned long long n = a[kKinds];
+            if (a[0] == 0 || a[1] == 0 || a[3] == 0 || a[4] == 0 || n == 0) continue;   // (a solo window has no commit stamp)
+            const auto d = [](unsigned long long x, unsigned long long y) { return (double) (long long) (y - x) * 1e-5; };
+            v[0].push_back(d(a[0], a[1]));
+            if (a[2] != 0) { v[1].push_back(d(a[1], a[2])); v[2].push_back(d(a[2], a[3])); }
+            else v[1].push_back(d(a[1], a[3]));
+            v[3].push_back(d(a[3], a[4])); v[4].push_back(d(a[4], n)); v[5].push_back(d(a[0], n));
+            if (rn[i] > 0 && rn[i] < 9) { bw[rn[i]].push_back(d(a[0], a[1])); br[rn[i]].push_back(d(a[0], n)); }
+        }
+        static const char* nm[6] = {"window", "window end>context rows done", "then>drafter", "drafter", "drafter end>window", "whole round"};
+        std::string out = "krater time (card clock, ms, median/mean, " + std::to_string(v[0].size()) + " rounds):";
+        for (int i = 0; i < 6; ++i) {
+            if (v[i].empty()) continue;
+            std::sort(v[i].begin(), v[i].end());
+            double sum = 0;
+            for (double x : v[i]) sum += x;
+            char t[96];
+            std::snprintf(t, sizeof t, " %s %.3f/%.3f;", nm[i], v[i][v[i].size() / 2], sum / (double) v[i].size());
+            out += t;
+        }
+        static const char* hm[5] = {"window wait", "window seen>drafter queued", "drafter wait", "drafts seen>launch", "launch"};
+        out += " | host, median:";
+        for (int i = 0; i < 5; ++i) {
+            if (kr_host[i].empty()) continue;
+            std::sort(kr_host[i].begin(), kr_host[i].end());
+            char t[96];
+            std::snprintf(t, sizeof t, " %s %.3f;", hm[i], kr_host[i][kr_host[i].size() / 2]);
+            out += t;
+            kr_host[i].clear();
+        }
+        basalt::log::info("basalt", "%s", out.c_str());
+        out = "krater rows (rows: window / round ms, median, count):";
+        for (int t = 1; t < 9; ++t) {
+            if (bw[t].empty()) continue;
+            std::sort(bw[t].begin(), bw[t].end()), std::sort(br[t].begin(), br[t].end());
+            char x[64];
+            std::snprintf(x, sizeof x, " %d: %.3f / %.3f, %zu;", t, bw[t][bw[t].size() / 2], br[t][br[t].size() / 2], bw[t].size());
+            out += x;
+        }
+        basalt::log::info("basalt", "%s", out.c_str());
+        std::fill(b, b + (N + 1) * kKinds, 0ull);
+        w = 0;
+    }
+    if (w < 0) return;
+    if (k == kWindow) rn[w] = rows;
+    const bool spin = (mode() == 2 && k == kWindow) || (mode() == 3 && k == kDraft);
+    if (spin) basalt::kernels::gpu_stamp_spin(b, w * kKinds + k, 200000, s);
+    else basalt::kernels::gpu_stamp(b, w * kKinds + k, s);
 }
 
 DecodeEvents& decode_events() {
@@ -148,6 +230,13 @@ std::string DecodeEvents::report() {
     char b[400];
     std::snprintf(b, sizeof b, "basalt decode events (GPU ms, %zu windows; median / mean):", v[0].size());
     out = b;
+    if (v[0].empty()) {   // LOCAL PATCH: which events the windows lack
+        for (int k = 0; k < kKinds; ++k) {
+            size_t n = 0;
+            for (size_t w = 1; w <= window; ++w) n += ok(w, k) ? 1 : 0;
+            out += " event" + std::to_string(k) + "=" + std::to_string(n) + "/" + std::to_string(window);
+        }
+    }
     for (int i = 0; i < 8; ++i) {
         if (v[i].empty()) continue;
         std::vector<double> x = v[i];
@@ -286,7 +375,14 @@ void Verifier::collect_profile() {
             prof_sum_[kind][1] -= gap(at(l, 1), at(l, 0));   // (hc-read0 shown split)
         }
     }
-    prof_sum_[0][26] += gap(at(L, 1), at(L, 0));
+    if (at(L, 5) != 0 && at(L, 6) != 0) {
+        prof_sum_[0][30] += gap(at(L, 5), at(L, 0));
+        prof_sum_[0][31] += gap(at(L, 6), at(L, 5));
+        prof_sum_[0][32] += gap(at(L, 1), at(L, 6));
+    } else {
+        prof_sum_[0][26] += gap(at(L, 1), at(L, 0));
+    }
+    prof_sum_[0][15] += gap(at(L, 7), at(L, 1));
     prof_graph0_ += gap(at(0, 0), at(L, 2));
     DecodeGaps& dg = decode_gaps();
     if (dg.draft_end != 0 && at(0, 0) > dg.draft_end) {
@@ -300,6 +396,14 @@ void Verifier::collect_profile() {
     dg.draft_end = 0;
     dg.verify_end = at(L, 1);
     ++prof_windows_;
+    // LOCAL PATCH: the solo path never printed what --profile gathers
+    // (the server hides the engine's stderr: BASALT_PROF_FILE takes the report too; the report clears the counts)
+    if (prof_windows_ >= 150) {
+        const std::string rep = profile_report();
+        basalt::log::raw("basalt solo GPU stages (ms/window):%s\n", rep.c_str());
+        if (const char* pf = std::getenv("BASALT_PROF_FILE"))
+            if (FILE* f = std::fopen(pf, "a")) { std::fprintf(f, "%s\n", rep.c_str()); std::fclose(f); }
+    }
 }
 
 }  // namespace basalt::core

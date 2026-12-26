@@ -22,6 +22,7 @@
 #pragma once
 
 #include "basalt/core/decode_host_timing.hpp"
+#include "basalt/core/krater_wait.hpp"
 #include <functional>
 #include <cstdio>
 
@@ -107,6 +108,15 @@ struct DecodeEvents {
         if (!on || window >= hs.size()) return;
         hs[window][(size_t) i] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
+    // LOCAL PATCH: the host's time by section (ms), summed: [i] ends at host(i)
+    double hsum[16] = {}, hlast = 0;
+    std::vector<float> hv[16];
+    void host(int i) {
+        if (!on) return;
+        const double n = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (hlast > 0) { hsum[i] += n - hlast; hv[i].push_back((float) (n - hlast)); }
+        hlast = n;
+    }
     void enable(size_t max_windows);
     void next_window() { if (on) ++window; }
     void record(Kind k, cudaStream_t s, size_t ahead = 0);
@@ -114,6 +124,18 @@ struct DecodeEvents {
     std::string report();
 };
 DecodeEvents& decode_events();
+
+/// Krater, BASALT_KRATER_TIME=1: the card's own clock at the slot path's stations, medians every 500 windows.  2: the card
+/// waits 2 ms before a window's graph, so all of it is queued when it starts; 3: the same before the drafter's block.
+struct KraterTime {
+    enum Kind { kWindow, kWindowEnd, kCommit, kDraft, kDraftEnd, kKinds };
+    static int mode();
+    static void stamp(Kind k, cudaStream_t s);
+    /// The host's side of a round, by its own clock: each call closes the span since the last one under `k` (medians with
+    /// the card's).  0 window seen, 1 drafter queued, 2 drafts seen, 3 the next window about to go out, 4 it is out.
+    static void host(int k);
+    static int rows;   ///< the window about to be stamped: its rows (the times by row count)
+};
 
 /// The routed-expert counts of every verifier's zero-doorbell windows, summed into `out` ([n] counts, n = n_layers *
 /// n_expert; they only grow, wrapping at 2^32: a reader takes differences). False when no verifier keeps them. Copied
@@ -243,6 +265,8 @@ public:
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Row `t` of the last window's head logits (n_vocab floats) to the host, every one exact. Valid after run().
     bool copy_logits(int t, float* host) const;
+    /// Krater, to measure: the head's input rows 0..n of the last window (n_embd floats each) to the host.
+    bool copy_head_input(int n, float* host) const;
     /// Rows t0..t0+n of the last window's head: picks[t]'s log probability and the row's `top` likeliest tokens,
     /// kernels::kLogprobStride floats a row to `host` (basalt/kernels/logprobs.hpp). Valid after run().
     /// `bounded`: a screened head's rows outside its exact list stay at their upper bounds (no exact pass again), so
@@ -787,6 +811,7 @@ private:
     bool landed_glue_ = true;             // every device-planned layer captured so far ran dec_moe_glue
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
+    KraterWait kr_commit_, kr_window_;
     int commit_deferred_ = 0;   ///< commit_defer's kept rows, its graph not launched yet
     bool go_recorded_ = false;  ///< ev_commit_go_ already marks the window the deferred commit follows
     bool early_ = false;        ///< commit_early launched the last window's commit graph

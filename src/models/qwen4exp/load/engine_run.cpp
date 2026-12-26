@@ -1,4 +1,6 @@
+#include <cstdlib>
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/gpu/runtime.hpp"
 
 #include "basalt/models/vram_reserve.hpp"
@@ -481,8 +483,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     // one card: the chunk size from which every expert streams follows the probed link (a second card keeps its own)
     if (!(o.peer_device >= 1 || split_mode) && main_link_gbps > 0.0) {
-        const int64_t sam = stream_all_min_for_gbps(main_link_gbps, basalt::prefill::Prefill::kStreamAllMinDefault,
+        int64_t sam = stream_all_min_for_gbps(main_link_gbps, basalt::prefill::Prefill::kStreamAllMinDefault,
                                                     basalt::prefill::Prefill::kStreamAllMinCap);
+        // every expert in VRAM: the link moves none, and from here up the fused path is the faster one (measured, 7900 XTX)
+        // (1025: the short reads' own layout then takes whole 256-token chunks up to 1024)
+        {
+            uint64_t all = 0;
+            const auto& lay = basalt::kernels::cpu::expert_layout();
+            for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) all += lay.layer_total_bytes(l);
+            size_t free_b = 0, total_b = 0;
+            if (all > 0 && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && all < (uint64_t) total_b / 10 * 8) sam = 1025;
+        }
+        if (const char* v = std::getenv("BASALT_KRATER_SAM")) sam = std::strtoll(v, nullptr, 10);
         basalt::prefill::Prefill::set_stream_all_min(sam);
         if (sam != basalt::prefill::Prefill::kStreamAllMinDefault)
             basalt::log::info("basalt generate", "prompt chunks stream every expert from %lld tokens on (%.1f GB/s link)",

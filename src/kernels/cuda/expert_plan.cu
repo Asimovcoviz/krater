@@ -1,4 +1,5 @@
 // src/kernels/cuda/expert_plan.cu - moe_plan and moe_sort (basalt/kernels/expert_plan.hpp).
+#include "basalt/core/code_unit.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_plan.cuh"
 #include "basalt/kernels/pdl.hpp"
@@ -20,7 +21,8 @@ void check(const char* what) {
 // warp scans its experts' counts at once and adds the warps' before it, giving each used expert its group and first entry;
 // each pair then takes its place in its group after the pairs before it that chose the same expert (plan_entries). The
 // blob table (constant) is staged in shared memory before pdl_wait, the pairs' choices after it.
-constexpr int kPlanThreads = 256;
+// Krater: a block of 256 threads, or of 512 for a model of more than 256 experts (Mistral 5 Nano has 512).
+template <int kPlanThreads>
 __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* __restrict__ ids, int n, int n_expert,
                                                                  const unsigned long long* __restrict__ blobs, unsigned long long* __restrict__ ptr,
                                                                  int32_t* __restrict__ start, int32_t* __restrict__ n_groups,
@@ -107,7 +109,7 @@ __global__ void __launch_bounds__(256) sort_count_kernel(const int32_t* __restri
     __syncthreads();
     const int lo = blockIdx.x * kSortPairs, hi = min(pairs, lo + kSortPairs);
     for (int i = lo + threadIdx.x; i < hi; i += blockDim.x)
-        if (ids[i] >= 0) atomicAdd(&hist[ids[i]], 1);   // a pair another card computes has no expert here
+        if (const int e = ids[i]; e >= 0 && e < n_expert) atomicAdd(&hist[e], 1);   // a pair another card computes has no expert here; Krater: nor a number past the last
     __syncthreads();
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) counts[(size_t) blockIdx.x * n_expert + e] = hist[e];
 }
@@ -156,7 +158,7 @@ __global__ void __launch_bounds__(32) sort_scatter_kernel(const int32_t* __restr
     const int lo = blockIdx.x * kSortPairs, hi = min(pairs, lo + kSortPairs);
     for (int i0 = lo; i0 < hi; i0 += 32) {
         const int i = i0 + lane;
-        const int e = i < hi ? ids[i] : -1;
+        const int id = i < hi ? ids[i] : -1, e = id < n_expert ? id : -1;
         const unsigned same = __match_any_sync(0xffffffffu, e);
         const int rank = __popc(same & ((1u << lane) - 1u));
         if (e >= 0) {
@@ -179,9 +181,11 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
     const int n = rows * k;
     if (n <= 0) return;
     if (n > kPlanMaxPairs) throw std::runtime_error("moe_plan: more pairs than kPlanMaxPairs");
-    if (n_expert > kPlanThreads) throw std::runtime_error("moe_plan: more experts than a block's threads");
-    launch_pdl(moe_plan_kernel, dim3(1), dim3(kPlanThreads),
-               (size_t) n_expert * (2 * sizeof(unsigned long long) + (2 + kPlanThreads / 32) * sizeof(int32_t)) + (size_t) n * sizeof(int32_t),
+    if (n_expert > 512) throw std::runtime_error("moe_plan: more experts than a block's threads");
+    const int threads = n_expert > 256 ? 512 : 256;
+    const size_t shared = (size_t) n_expert * (2 * sizeof(unsigned long long) + (size_t) (2 + threads / 32) * sizeof(int32_t)) +
+                          (size_t) n * sizeof(int32_t);
+    launch_pdl(threads == 512 ? moe_plan_kernel<512> : moe_plan_kernel<256>, dim3(1), dim3(threads), shared,
                (cudaStream_t) stream, ids, n, n_expert, blobs, ptr, start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
     check("moe_plan");
 }
@@ -205,3 +209,5 @@ void moe_sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, 
 }
 
 }  // namespace basalt::kernels
+
+BASALT_CODE_UNIT(expert_plan)

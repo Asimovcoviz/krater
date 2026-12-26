@@ -1274,6 +1274,17 @@ namespace { __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
 #endif
     buf[i] = t;
 } }
+namespace { __global__ void gpu_stamp_spin_kernel(unsigned long long* buf, int i, unsigned ticks) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    const unsigned long long t0 = (unsigned long long) wall_clock64();
+    unsigned long long t = t0;
+    while (t - t0 < ticks) t = (unsigned long long) wall_clock64();
+    buf[i] = t;
+#endif
+} }
+void gpu_stamp_spin(unsigned long long* buf, int i, unsigned ticks, void* stream) {
+    gpu_stamp_spin_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(buf, i, ticks);
+}
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {
     gpu_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);
 }

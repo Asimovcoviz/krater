@@ -28,12 +28,14 @@
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "nvfp4_oracle.hpp"
 
 
 #include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -405,7 +407,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         float* d_union = nullptr;
         ck(cudaMalloc(&d_union, (size_t) nq * us.n_head * HD * 4), "malloc");
         void* d_uscratch = nullptr;
-        const uint64_t uscratch = k::qsa_prompt_union_scratch_bytes(nq);
+        const uint64_t uscratch = k::qsa_prompt_union_scratch_bytes(nq) + (32ull << 20);   // spare: the split walk
         ck(cudaMalloc(&d_uscratch, uscratch), "malloc");
         if (!k::qsa_prompt_attn_union(d_uq, pl, d_ids, d_steps, cap, us, d_union, nullptr, nullptr, nq, d_uscratch,
                                       uscratch, nullptr)) {
@@ -424,6 +426,86 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         cudaFree((void*) d_uq);
         cudaFree(d_union);
         cudaFree(d_uscratch);
+    }
+    // 6. NVFP4 (LOCAL PATCH, gfx11): the union kernel on the 16-head shape against FP64 on a sample of queries, every
+    //    value finite. It rotates nothing, so q goes in as it is. Timed against the per-query kernel.
+    if (fmt == 3) {
+        k::QsaShapes us = s;
+        us.n_head = 16;
+        const int64_t UH = us.n_head;
+        std::vector<float> uq((size_t) nq * UH * HD);
+        for (auto& x : uq) x = nd(rng) * 2.0f;
+        const float* d_uq = up(uq);
+        float *d_union = nullptr, *d_ref = nullptr;
+        ck(cudaMalloc(&d_union, uq.size() * 4), "malloc");
+        ck(cudaMalloc(&d_ref, uq.size() * 4), "malloc");
+        void* d_us = nullptr;
+        const uint64_t ub = k::qsa_prompt_union_scratch_bytes(nq) + (32ull << 20);   // spare: the split walk
+        ck(cudaMalloc(&d_us, ub), "malloc");
+        float ms_u = 0, ms_r = 0;
+        bool took = true;
+        int& shape = basalt::models::qwen4exp::active_shape_index_ref();
+        const int shape0 = shape;
+        shape = basalt::models::qwen4exp::kA3bShape;   // the per-query kernel for 16 heads
+        for (int r = 0; r < reps + 1 && took; ++r) {
+            ck(cudaDeviceSynchronize(), "sync");
+            auto t0 = std::chrono::steady_clock::now();
+            took = k::qsa_prompt_attn_union(d_uq, pl, d_ids, d_steps, cap, us, d_union, nullptr, nullptr, nq, d_us, ub, nullptr);
+            ck(cudaDeviceSynchronize(), "nv4 union");
+            auto t1 = std::chrono::steady_clock::now();
+            if (!took) std::printf("  union refused\n");
+            if (!k::qsa_prompt_attn_batch(d_uq, pl, d_ids, d_steps, cap, us, d_ref, nq, nullptr)) { took = false; std::printf("  per-query refused\n"); }
+            ck(cudaDeviceSynchronize(), "nv4 batch");
+            auto t2 = std::chrono::steady_clock::now();
+            if (r) {
+                ms_u += std::chrono::duration<float, std::milli>(t1 - t0).count();
+                ms_r += std::chrono::duration<float, std::milli>(t2 - t1).count();
+            }
+        }
+        shape = shape0;
+        if (!took) {
+            std::printf("  the NVFP4 union kernel does not run here (not gfx11, or switched off)\n");
+        } else {
+            std::vector<float> un(uq.size()), rf(uq.size());
+            ck(cudaMemcpy(un.data(), d_union, un.size() * 4, cudaMemcpyDeviceToHost), "down");
+            ck(cudaMemcpy(rf.data(), d_ref, rf.size() * 4, cudaMemcpyDeviceToHost), "down");
+            const size_t badu = nonfinite(un);
+            double eu = 0, er = 0, sc = 0, du = 0;
+            for (size_t i = 0; i < un.size(); ++i) du = std::max(du, (double) std::fabs(un[i] - rf[i]));
+            for (int64_t i = 0; i < nq; i += std::max<int64_t>(1, nq / 16)) {
+                const int64_t w = steps[i * k::kStepCount + k::kStepWidth];
+                const int32_t* sel = ids.data() + i * cap;
+                for (int64_t h = 0; h < UH; ++h) {
+                    const int64_t kvh = h / (UH / NKV);
+                    std::vector<double> sco((size_t) w);
+                    double mx = -1e300, l = 0;
+                    auto row_of = [&](int64_t c) {
+                        return ((int64_t) table[sel[c] / PS] * NKV + kvh) * PS + sel[c] % PS;
+                    };
+                    for (int64_t c = 0; c < w; ++c) {
+                        double a2 = 0;
+                        for (int64_t d = 0; d < HD; ++d) a2 += (double) uq[(i * UH + h) * HD + d] * f4v(kf4, row_of(c), d);
+                        sco[c] = a2 / 16.0;
+                        mx = std::max(mx, sco[c]);
+                    }
+                    for (auto& x : sco) { x = std::exp(x - mx); l += x; }
+                    for (int64_t d = 0; d < HD; ++d) {
+                        double a2 = 0;
+                        for (int64_t c = 0; c < w; ++c) a2 += sco[c] * f4v(vf4, row_of(c), d);
+                        const double r = a2 / l;
+                        const size_t at = (size_t) ((i * UH + h) * HD + d);
+                        sc = std::max(sc, std::fabs(r));
+                        eu = std::max(eu, std::fabs(un[at] - r));
+                        er = std::max(er, std::fabs(rf[at] - r));
+                    }
+                }
+            }
+            union_ok = badu == 0 && eu <= 1.5e-3 * sc && du <= 2e-3 * sc;
+            std::printf("  %s nvfp4 union ctx %lld: vs FP64 union %.3g, per-query %.3g (scale %.3g); union vs per-query %.3g; "
+                        "%zu non-finite; %.3f -> %.3f ms per chunk (%.2fx)\n", union_ok ? "PASS" : "FAIL", (long long) ctx,
+                        eu, er, sc, du, badu, ms_r / reps, ms_u / reps, ms_r / ms_u);
+        }
+        cudaFree((void*) d_uq); cudaFree(d_union); cudaFree(d_ref); cudaFree(d_us);
     }
     const bool tc_bounds = fmt != 2;   // int8, fp16 and NVFP4 take the tensor-core bounds, q4_0 the looser 4-bit ones
     const bool ok1 = tc_bounds ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
@@ -460,6 +542,11 @@ int main(int argc, char** argv) {
     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
     int fails = 0;
+    if (argc > 4 && std::atoi(argv[4]) == 3) {   // LOCAL PATCH: the NVFP4 cases alone
+        for (int64_t c : {ctx, (int64_t) 1500, (int64_t) 2100}) fails += run(3, c, std::min<int64_t>(nq, c < 2048 ? 1500 : c == 2100 ? 256 : nq), reps);
+        std::printf("FAILURES: %d\n", fails);
+        return fails;
+    }
     fails += run(1, ctx, nq, reps);
     fails += run(0, ctx, nq, reps);   // FP16 KV
     fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)

@@ -191,7 +191,10 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
     const int32_t* sel_r = sel + (size_t) r * top_k;
 
     auto key_at = [&](int32_t t_base, int kk) -> int32_t {
-        return use_sel ? __ldg(sel_r + t_base + kk) : t_base + kk;
+        if (!use_sel) return t_base + kk;
+        const int32_t key = __ldg(sel_r + t_base + kk);
+        if constexpr (WHOLE_ROW) return (uint32_t) key < (uint32_t) n ? key : 0;   // Krater: a prompt never reads outside its keys
+        return key;
     };
     auto load_scales = [&](int32_t t_base, int nt_cur) -> float4 {
         if (tid >= kAttnKeys || tid >= nt_cur) return make_float4(0.f, 0.f, 0.f, 0.f);
@@ -356,15 +359,32 @@ __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_
     const int nc = (int) ((nk + kAttnChunk - 1) / kAttnChunk);
     __shared__ float s_a[kMaxCachedChunks];
     __shared__ float s_M, s_L;
-    if (d == 0) {
+    if (nc <= kMaxCachedChunks) {
+        // a thread reads a chunk's part, so one wait covers all of them; the sums below keep their order
+        __shared__ Part s_p[kMaxCachedChunks];
+        if (d < nc) s_p[d] = parts[((size_t) rs * chunks + d) * kSdsaMaxHeads + h];
+        __syncthreads();
+        if (d < 32) {
+            float M = -INFINITY;
+            for (int c = d; c < nc; c += 32) M = fmaxf(M, s_p[c].m);
+#pragma unroll
+            for (int o = 16; o; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
+            for (int c = d; c < nc; c += 32) s_a[c] = expf(s_p[c].m - M);
+            if (d == 0) s_M = M;
+        }
+        __syncthreads();
+        if (d == 0) {
+            float L = 0.f;
+            for (int c = 0; c < nc; ++c) L += s_p[c].l * s_a[c];
+            s_L = L;
+        }
+    } else if (d == 0) {
         float M = -INFINITY;
         for (int c = 0; c < nc; ++c) M = fmaxf(M, parts[((size_t) rs * chunks + c) * kSdsaMaxHeads + h].m);
         float L = 0.f;
         for (int c = 0; c < nc; ++c) {
             const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads + h;
-            const float a = expf(parts[pi].m - M);
-            if (c < kMaxCachedChunks) s_a[c] = a;
-            L += parts[pi].l * a;
+            L += parts[pi].l * expf(parts[pi].m - M);
         }
         s_M = M;
         s_L = L;
@@ -373,9 +393,18 @@ __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_
     const float M = s_M, L = s_L;
     float O = 0.f;
     if (nc <= kMaxCachedChunks) {
-        for (int c = 0; c < nc; ++c) {
-            const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads + h;
-            O += outs[pi * kSdsaHeadDim + d] * s_a[c];
+        constexpr int kAhead = 16;   // chunks a pass loads together
+        for (int c0 = 0; c0 < nc; c0 += kAhead) {
+            float v[kAhead];
+#pragma unroll
+            for (int i = 0; i < kAhead; ++i)
+                v[i] = c0 + i < nc ? outs[(((size_t) rs * chunks + c0 + i) * kSdsaMaxHeads + h) * kSdsaHeadDim + d] : 0.f;
+#if defined(__HIPCC__)
+            asm volatile("" ::: "memory");
+#endif
+#pragma unroll
+            for (int i = 0; i < kAhead; ++i)
+                if (c0 + i < nc) O += v[i] * s_a[c0 + i];
         }
     } else {
         for (int c = 0; c < nc; ++c) {

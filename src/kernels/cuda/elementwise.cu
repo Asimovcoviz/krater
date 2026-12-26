@@ -1,4 +1,5 @@
 // src/kernels/cuda/elementwise.cu - the glue kernels.  See the header for why each exists.
+#include "basalt/core/code_unit.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/doorbell.cuh"
@@ -209,6 +210,94 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t
 __global__ void wait_word_kernel(const volatile uint32_t* word, uint32_t value) {
     while (doorbell_load_acquire((const uint32_t*) word) != value) spin_pause();
     __threadfence_system();
+}
+
+__global__ void leave_word_kernel(volatile uint32_t* word, uint32_t value) { *word = value; }
+
+void leave_word(uint32_t* word, uint32_t value, void* stream) {
+    leave_word_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, value);
+}
+
+// Every wave throws its workgroup processor's instruction cache away (gfx10 and later) and stays a while, so that all get one.
+__global__ void drop_code_cache_kernel(uint32_t turns, volatile uint32_t* word) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    __asm__ volatile("s_icache_inv\n\ts_nop 7\n\ts_nop 7");
+#endif
+    uint32_t v = threadIdx.x + 1;
+    for (uint32_t i = 0; i < turns; ++i) v = v * 1664525u + 1013904223u;
+    if (v == 0 && turns > 1u << 30) *word = v;
+}
+
+void drop_code_cache(uint32_t* word, void* stream) {
+    drop_code_cache_kernel<<<6144, 64, 0, (cudaStream_t) stream>>>(4000, word);
+}
+
+// Steady arithmetic, to bring the card's clock and supply up before the first heavy work.
+__global__ void warm_card_kernel(uint32_t turns, volatile uint32_t* word) {
+    float a = 1.0f + (float) threadIdx.x * 1e-3f, b = a * 0.5f, c = a * 0.25f, d = a * 0.125f;
+    for (uint32_t i = 0; i < turns; ++i) a = fmaf(a, 0.999f, b), b = fmaf(b, 0.998f, c), c = fmaf(c, 0.997f, d), d = fmaf(d, 0.996f, 1e-3f);
+    if (a + b + c + d == -1.0f) *word = 1;
+}
+
+void warm_card(uint32_t* word, uint32_t groups, uint32_t turns, void* stream) {
+    warm_card_kernel<<<groups, 256, 0, (cudaStream_t) stream>>>(turns, word);
+}
+
+__global__ void note_outside_kernel(const int32_t* __restrict__ v, int64_t n, int32_t below, volatile uint32_t* word) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && (v[i] < -1 || v[i] >= below)) *word = (uint32_t) i + 1;
+}
+
+void note_outside(const int32_t* v, int64_t n, int32_t below, uint32_t* word, void* stream) {
+    if (n > 0) note_outside_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(v, n, below, word);
+}
+
+__global__ void note_nan_kernel(const float* __restrict__ v, int64_t n, volatile uint32_t* word, uint32_t value) {
+    bool bad = false;
+    for (int64_t i = (int64_t) blockIdx.x * 65536 + threadIdx.x, end = min((int64_t) (blockIdx.x + 1) * 65536, n); i < end; i += 256)
+        bad |= (__float_as_uint(v[i]) & 0x7f800000u) == 0x7f800000u;
+    if (bad && *word == 0) *word = value;
+}
+
+void note_nan(const float* v, int64_t n, uint32_t* word, uint32_t value, void* stream) {
+    if (n > 0) note_nan_kernel<<<(unsigned) ((n + 65535) / 65536), 256, 0, (cudaStream_t) stream>>>(v, n, word, value);
+}
+
+__global__ void touch_pages_kernel(uint32_t* __restrict__ p, uint32_t pages, uint32_t salt) {
+    const uint32_t i = blockIdx.x * 64 + threadIdx.x;
+    if (i < pages) p[(size_t) i * 1024] = (i + salt) * 2654435761u;
+}
+
+__global__ void check_pages_kernel(const uint32_t* __restrict__ p, uint32_t pages, uint32_t salt, uint32_t* wrong) {
+    const uint32_t i = blockIdx.x * 64 + threadIdx.x;
+    if (i < pages && p[(size_t) i * 1024] != (i + salt) * 2654435761u) atomicAdd(wrong, 1u);
+}
+
+void touch_pages(void* p, size_t bytes, uint32_t salt, uint32_t* wrong, void* stream) {
+    const uint32_t pages = (uint32_t) (bytes / 4096);
+    if (pages == 0) return;
+    touch_pages_kernel<<<(pages + 63) / 64, 64, 0, (cudaStream_t) stream>>>((uint32_t*) p, pages, salt);
+    check_pages_kernel<<<(pages + 63) / 64, 64, 0, (cudaStream_t) stream>>>((const uint32_t*) p, pages, salt, wrong);
+}
+
+__global__ void page_sums_kernel(const uint32_t* __restrict__ p, size_t words, uint64_t* __restrict__ out) {
+    __shared__ uint32_t s[256][2];
+    const size_t at = (size_t) blockIdx.x * 16384;
+    uint32_t a = 0, b = 0;
+    for (uint32_t i = threadIdx.x; i < 16384 && at + i < words; i += 256) {
+        const uint32_t w = p[at + i];
+        a += w, b += w * (2 * i + 1);
+    }
+    s[threadIdx.x][0] = a, s[threadIdx.x][1] = b;
+    __syncthreads();
+    if (threadIdx.x) return;
+    a = b = 0;
+    for (int i = 0; i < 256; ++i) a += s[i][0], b += s[i][1];
+    out[blockIdx.x] = (uint64_t) b << 32 | a;
+}
+
+void page_sums(const void* p, size_t bytes, uint64_t* out, void* stream) {
+    if (bytes >= 4) page_sums_kernel<<<(unsigned) ((bytes + 65535) / 65536), 256, 0, (cudaStream_t) stream>>>((const uint32_t*) p, bytes / 4, out);
 }
 
 void wait_word(const uint32_t* word, uint32_t value, void* stream) {
@@ -454,3 +543,5 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
 }
 
 }  // namespace basalt::kernels
+
+BASALT_CODE_UNIT(elementwise)

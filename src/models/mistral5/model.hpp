@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/card_check.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -23,7 +24,8 @@ namespace basalt::models::mistral5 {
 constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
 /// MTP drafts after an anchor at most (the pack's depth caps it).
-constexpr int kMaxDrafts = 3;
+constexpr int kMaxDrafts = 6;
+constexpr int kCopyRows = 8;   // Krater: a window of copied text (ModelSession::max_copy_window)
 // a subset draft head's spare rows (spec::DraftCtx), of which a prompt may take kDraftCtxPromptRows; the target's picks
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
@@ -76,7 +78,11 @@ struct MtpWeights {
     Mx8 eh;
     SdsaWeights sdsa;
     MoeWeights moe;
+    Mx8 fuse;   // [E][3 E], with Geometry::mtp_fuse: h + fuse . [tap 0 | tap 1 | rms(h)] is the state the block reads
 };
+/// Krater: the mixers (from 0) whose normed inputs a fused MTP block reads beside the final state (EAGLE-3 with three taps, weights
+/// and definition: andginja, spark.cu, MIT).
+inline constexpr int kFuseTaps[2] = {3, 21};
 
 class TierExperts;
 class PromptPath;
@@ -104,7 +110,18 @@ public:
     /// (draft_map null).
     const Mx8& draft_head() const { return dmap_ ? dhead_ : head_; }
     const int32_t* draft_map() const { return dmap_; }
+    /// Krater: the same for drafts of several sessions in one chain, whose pick over a subset needs thread-block clusters: on
+    /// HIP the whole head.
+#if defined(BASALT_BACKEND_HIP)
+    const int32_t* batch_draft_map() const { return nullptr; }
+#else
+    const int32_t* batch_draft_map() const { return dmap_; }
+#endif
+    const Mx8& batch_draft_head() const { return batch_draft_map() ? dhead_ : head_; }
     const uint8_t* head_screen() const { return head_screen_; }
+    /// Krater: the main head's 2-bit copy (mx_sample; null: windows take the full head) and its calls' scratch of kRows rows.
+    const uint8_t* sample_copy() const { return sample_copy_; }
+    void* sample_scratch() const { return sample_scratch_; }
     /// The draft head's context rows (a subset head): a request's prompt (`prompt`, may be null) and the target's pick
     /// (`pick`, -1 none) noted, the tokens the subset lacks given spare rows (their head rows, their 2-bit copy and their
     /// map entries rewritten on `stream`). Rows only ever hold a token's own row, so a slot's draft read alongside picks
@@ -143,6 +160,8 @@ public:
     bool shared_init(std::string& err);
     /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
+    /// Krater (BASALT_KRATER_VERIFY=1): the weights on the card against the start's, the RAM experts as the card reads them.
+    void check_card(const char* when);
     int reserve_mib() const { return reserve_mib_; }
     /// Device bytes KV growth leaves free for a prompt chunk: a full-width chunk's buffers and the staging of the experts
     /// off the card, less what the open prompt path already holds; 0 when the card holds only copies, which a prompt
@@ -158,6 +177,8 @@ private:
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
     bool draft_vocab(std::string& err);
+    bool mtp_weights(const std::string& path, std::string& err);   // Krater: a retrained block over the pack's
+    std::string mtp_file_;
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
 
     Pack pack_;
@@ -173,6 +194,8 @@ private:
     Mx8 head_;
     Mx8 dhead_;
     int32_t* dmap_ = nullptr;
+    uint8_t* sample_copy_ = nullptr;
+    void* sample_scratch_ = nullptr;
     uint8_t* head_screen_ = nullptr;   // the draft head's 2-bit copy (mx_screen)
     spec::DraftCtx dctx_;              // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;
@@ -198,6 +221,8 @@ private:
     std::unique_ptr<PromptPath> prompt_;
     std::unique_ptr<BatchScratch> batch_;
     mutable core::SharedKvPool kv_pool_;
+    core::CardCheck check_;
+    bool checked_ = false;
 };
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.

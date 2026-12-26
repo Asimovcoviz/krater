@@ -167,6 +167,10 @@ void native_mxfp8_mmvq_grouped(const void* weights, const void* x_q8_1, float* y
                                int ncols, void* stream);
 void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, const int* list, const int* count, int cap,
                             int ncols, float* y, void* stream);
+/// Krater: native_mxfp8_mmvq, relu(cap tanh(y / cap))^2 and native_quantize_q8_1 in one launch, the bits of the three: y_q8_1
+/// [ncols][n_out / 32] blocks, not x_q8_1's memory. False: not on this card (nothing launched).
+bool native_mxfp8_mmvq_relu2_q8(const void* weights, const void* x_q8_1, void* y_q8_1, int n_in, int n_out, int ncols, float cap,
+                                void* stream);
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
 bool native_mmvq_supported(int ggml_type) noexcept;

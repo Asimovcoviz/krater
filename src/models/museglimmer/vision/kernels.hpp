@@ -26,8 +26,9 @@ void launch_ln_mx8(const float* x, const float* w, const float* b, int rows, int
 /// LayerNorm of `rows` rows of x as bf16 rows of W.
 void launch_ln_bf16(const float* x, const float* w, const float* b, int rows, int W, float eps, uint16_t* y, cudaStream_t s);
 
-/// `rows` fp32 rows of `cols` (ld apart) rounded into MXFP8 planes of `rows` rows, optionally after + bias and the erf GELU.
-void launch_mx8(const float* x, const float* bias, bool gelu, int rows, int cols, int ld, void* act, cudaStream_t s);
+/// `rows` fp32 rows of `cols` (ld apart) rounded into MXFP8 planes of `rows` rows, optionally after x alpha, + bias
+/// and the erf GELU.
+void launch_mx8(const float* x, const float* bias, bool gelu, int rows, int cols, int ld, void* act, cudaStream_t s, float alpha = 1.f);
 
 /// g [rows][3W] (q, k, v of window-order rows r0 .. r0 + rows) + bias, q and k turned by the 2D rotary positions of their
 /// patches (pair i with i + 48 of each head: i < 24 by (column + 1) inv[i], else by (row + 1) inv[i - 24]), into the fp16
@@ -43,6 +44,15 @@ struct AttnBlock {
 /// fp32 [n][heads * 96].
 void launch_attention(const uint16_t* q, const uint16_t* k, const uint16_t* v, const AttnBlock* blocks, int count, int n,
                       int heads, float* out, cudaStream_t s);
+
+/// Krater, attn_g11.cu: the same on gfx11's matrix units (here(): this device has them, BASALT_KRATER_GLIMMER_VISION=0 off).  q, k, v are fp16
+/// tiles of 16 rows, [heads][ceil(n / 16)][6][16][16], written by launch_qkv_g11 (launch_qkv's values); query rows 16 t .. + 15
+/// read key tiles [span[2 t], span[2 t + 1]).  Every window but the last starts and ends on a tile; rows from n on hold no key.
+bool attention_g11_here();
+void launch_qkv_g11(const float* g, const float* bias, const int32_t* order, const float* inv_freq, int gw, int r0, int rows, int n,
+                    int heads, uint16_t* q, uint16_t* k, uint16_t* v, cudaStream_t s);
+void launch_attention_g11(const uint16_t* q, const uint16_t* k, const uint16_t* v, const int32_t* span, int n, int heads, float* out,
+                          cudaStream_t s);
 
 /// x[r0 + t][c] += g[t][c] + bias[c] for `rows` rows of `cols`.
 void launch_bias_residual(float* x, const float* g, const float* bias, int rows, int cols, cudaStream_t s);

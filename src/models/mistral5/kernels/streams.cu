@@ -3,6 +3,7 @@
 // (basalt/models/mistral5/kernels.hpp). A cluster of blocks per row, each a slice of it; a thread holds the same values of
 // every stream, so the write and the reads need no other thread until the norms' sums, which add in a fixed order (the
 // blocks' through each other's shared memory): a row's bits do not depend on the rows beside it.
+#include "basalt/core/code_unit.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include "basalt/kernels/pdl.hpp"
@@ -146,34 +147,78 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
 
 // step_kernel for many rows: a row a block of kSplit * kThreads threads (no cluster), slice b of it threads b * kThreads ..
 // and the sums in the same order (a slice's warps in order, then the slices in order), so the same bits.
+// Width: the row's values when known at compile time (0: a.width).
+template <int Width>
 __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const StepArgs a) {
     __shared__ float2 part[kSplit][kThreads / 32];
     __shared__ float2 slice_sum[kSplit];
     bk::pdl_wait();
-    const int r = blockIdx.x, W = a.width, n = W / kSplit, sl = threadIdx.x / kThreads, tt = threadIdx.x % kThreads;
+    constexpr int kPer = Width ? Width / (kSplit * kThreads) : mistral5::kPer;
+    const int r = blockIdx.x, W = Width ? Width : a.width, n = W / kSplit, sl = threadIdx.x / kThreads, tt = threadIdx.x % kThreads;
     const int base = sl * n;
     float* x = a.streams + (size_t) r * kStreams * W;
     float v[kStreams][kPer];
     float wr[kStreams], ret[kStreams];
-    if (a.write) {
+    // Everything the row reads goes out at once: one wait for the memory instead of one each for gates, streams, reads and norms.
+    float up[kPer], up2[kPer], norm[2][kPer], logit[2][kStreams];
 #pragma unroll
-        for (int s = 0; s < kStreams; ++s) {
-            wr[s] = 2.0f * sigmoidf(a.write[s]);
-            ret[s] = 1.0f - a.max_forget * sigmoidf(-a.retain[s]);
-        }
+    for (int s = 0; s < kStreams; ++s) {
+        wr[s] = a.write ? a.write[s] : 0.f, ret[s] = a.write ? a.retain[s] : 0.f;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) logit[j][s] = j < a.reads ? a.read[j].logit[s] : 0.f;
     }
+#pragma unroll
+    for (int k = 0; k < kPer; ++k) {
+        const int i = base + tt + k * kThreads;
+        const bool in = tt + k * kThreads < n;
+        up[k] = in && a.write ? a.update[(size_t) r * W + i] : 0.f;
+        up2[k] = in && a.write && a.update2 ? a.update2[(size_t) r * W + i] : 0.f;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) v[s][k] = in ? x[(size_t) s * W + i] : 0.f;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) norm[j][k] = in && j < a.reads ? a.read[j].norm[i] : 0.f;
+    }
+#if defined(__HIPCC__)
+    asm volatile("" ::: "memory");
+#endif
+#if defined(__HIPCC__)
+    // the gates are the row's, the same on every thread: a lane computes one of the 12, all read them
+    float gate = 0.f;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        const int l = threadIdx.x & 31;
+        if (l == s) gate = wr[s];
+        if (l == kStreams + s) gate = -ret[s];
+        if (l == 2 * kStreams + s) gate = logit[0][s];
+        if (l == 3 * kStreams + s) gate = logit[1][s];
+    }
+    gate = sigmoidf(gate);
+    const auto of = [&](int l) { return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, gate), l)); };
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        wr[s] = 2.0f * of(s), ret[s] = 1.0f - a.max_forget * of(kStreams + s);
+        logit[0][s] = of(2 * kStreams + s), logit[1][s] = of(3 * kStreams + s);
+    }
+#else
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        wr[s] = 2.0f * sigmoidf(wr[s]);
+        ret[s] = 1.0f - a.max_forget * sigmoidf(-ret[s]);
+        logit[0][s] = sigmoidf(logit[0][s]), logit[1][s] = sigmoidf(logit[1][s]);
+    }
+#endif
 #pragma unroll
     for (int k = 0; k < kPer; ++k) {
         const int i = base + tt + k * kThreads;
         if (tt + k * kThreads >= n) break;
         float u = 0.f;
         if (a.write) {
-            u = a.update[(size_t) r * W + i];
-            if (a.update2) u += a.update2[(size_t) r * W + i];
+            u = up[k];
+            if (a.update2) u += up2[k];
         }
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
-            float xs = x[(size_t) s * W + i];
+            float xs = v[s][k];
             if (a.write) {
                 xs = xs * ret[s] + u * wr[s];
                 x[(size_t) s * W + i] = xs;
@@ -187,7 +232,7 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
 #pragma unroll
     for (int j = 0; j < 2; ++j)
 #pragma unroll
-        for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
+        for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? logit[j][s] : 0.f;
     float o[2][kPer], ss[2] = {0.f, 0.f};
 #pragma unroll
     for (int k = 0; k < kPer; ++k) {
@@ -226,7 +271,7 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
         for (int k = 0; k < kPer; ++k) {
             if (tt + k * kThreads >= n) break;
             const int i = base + tt + k * kThreads;
-            const float y = o[j][k] * inv[j] * rd.norm[i];
+            const float y = o[j][k] * inv[j] * norm[j][k];
             rd.out[(size_t) r * W + i] = y;
             if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
         }
@@ -264,10 +309,10 @@ void stream_step(float* streams, const float* update, const float* update2, cons
     StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
 #if defined(__HIPCC__)
-    bk::launch_pdl(step_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+    bk::launch_pdl(width == 3072 ? step_rows_kernel<3072> : step_rows_kernel<0>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
 #else
     if (rows >= kStepRowsFrom)   // a prompt chunk's rows: a block a row, the same sums in the same order
-        bk::launch_pdl(step_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+        bk::launch_pdl(step_rows_kernel<0>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else {
         auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;
         bk::launch_pdl(kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
@@ -278,3 +323,5 @@ void stream_step(float* streams, const float* update, const float* update2, cons
 }
 
 }  // namespace basalt::models::mistral5
+
+BASALT_CODE_UNIT(streams)

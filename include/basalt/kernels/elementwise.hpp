@@ -91,6 +91,21 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t
 /// Holds the stream until *word (mapped host memory the host writes) equals `value`, then fences so what the host wrote
 /// before the word is visible to the work queued after it.
 void wait_word(const uint32_t* word, uint32_t value, void* stream);
+/// Krater: every workgroup processor drops its instruction cache; steady arithmetic on `groups` groups. `word` is never written.
+void drop_code_cache(uint32_t* word, void* stream);
+void warm_card(uint32_t* word, uint32_t groups, uint32_t turns, void* stream);
+/// Krater: a word of every 4 KiB page of p[0..bytes) is written, then read by another launch, which counts the pages that
+/// hold something else into the page-locked host word. The block's contents are lost.
+void touch_pages(void* p, size_t bytes, uint32_t salt, uint32_t* wrong, void* stream);
+/// Krater: `value` into the page-locked host word once everything before it on `stream` has run: after a driver reset the
+/// word tells how far the card came.
+void leave_word(uint32_t* word, uint32_t value, void* stream);
+/// Krater: 1 + the place of a value of v[0..n) outside -1 .. below-1 into the page-locked host word (untouched when there is none).
+void note_outside(const int32_t* v, int64_t n, int32_t below, uint32_t* word, void* stream);
+/// Krater: `value` into the page-locked host word if a value of v[0..n) is not finite and the word is still 0.
+void note_nan(const float* v, int64_t n, uint32_t* word, uint32_t value, void* stream);
+/// Krater: a checksum of every 64 KiB of p[0..bytes) into out (core::CardCheck).
+void page_sums(const void* p, size_t bytes, uint64_t* out, void* stream);
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);

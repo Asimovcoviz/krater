@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include <string>
 #include <vector>
@@ -96,6 +97,8 @@ struct Verifier::WindowRecorder {
     int comb_columns(int64_t l) const;
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
+
+    kernels::KraterShared kr_sh;   // n_tok > 0: the layer's shared expert runs inside post's grouped launches
 
     bool fuse_head_gr = false;
 };

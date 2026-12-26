@@ -6,6 +6,8 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include <cstdlib>
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -390,6 +392,25 @@ int default_dq_slots() {
     return 8;
 }
 
+namespace detail {
+int dq_slot_count() { return krater_lean() && !mmq_plan().fallback ? 0 : default_dq_slots(); }
+bool g_resident_layout = false;
+bool krater_lean() {
+    static const bool on = [] { const char* v = std::getenv("BASALT_KRATER_LEAN"); return v == nullptr || std::atoi(v) != 0; }();
+    return on;
+}
+int64_t krater_group_max() {
+    static const int64_t v = [] { const char* e = std::getenv("BASALT_KRATER_GRP_MAX"); return e ? (int64_t) std::atoll(e) : (int64_t) 1024; }();
+    return v;
+}
+// the grouped kernels' scratch, the tokens' q8_1 rows, the experts' addresses and the group count
+size_t krater_group_scratch(size_t T) {
+    if ((int64_t) T > krater_group_max() || !fp4_every_layer()) return 0;
+    return al256(basalt::kernels::native_expert_scratch_bytes((int64_t) (T * K), FF)) + al256(T * (size_t) (N / 32) * 36) +
+           al256((size_t) NE * 8) + 256;
+}
+}  // namespace detail
+
 bool Prefill::carve(size_t T, void* alloc) {
     Impl& m = *impl_;
     Alloc& o = *static_cast<Alloc*>(alloc);
@@ -494,20 +515,23 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         if (base == nullptr) ok = false;
     }
-    m.dq_slots = default_dq_slots();
+    m.dq_slots = dq_slot_count();
     m.dq_batch = m.dq_slots / 2;
     for (int i = 0; i < m.dq_slots; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();
         m.ids_identity = o.take<int32_t>(T * K, ok);
+        m.kr_scr = krater_group_scratch(T) > 0 ? o.take<uint8_t>(krater_group_scratch(T), ok) : nullptr;
         m.bounds_dev = o.take<int32_t>((size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2)), ok);
-        m.grp_gu = o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
-        m.grp_d = o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
+        // (a resident layout's chunks run every layer in the grouped kernels: no gathered groups)
+        m.grp_gu = g_resident_layout ? nullptr : o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
+        m.grp_d = g_resident_layout ? nullptr : o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
         // (written at every run's start, not here: when serving, these are live expert-cache slots until a request
         // lends them - a write now would corrupt a resident expert)
         if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
     }
     m.ring = ring_slots(T);
+    for (int i = m.ring; i < STAGE; ++i) m.stage_dev[i] = nullptr;
     for (int i = 0; i < m.ring; ++i) {
         m.stage_dev[i] = o.take<uint8_t>((size_t) MAXBLOB(), ok);
         m.stage_live[i] = false;                        // a new buffer: nothing of an earlier layout to wait for
@@ -535,9 +559,9 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     o.base = (uint8_t*) borrow;
     o.cap = borrow_bytes;
     o.owned = &m.owned;
-    uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
-    void* ws = o.take<uint8_t>(GEMM_WS, ok);
-    if (ok) m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
+    uint16_t* gs = o.take<uint16_t>((size_t) gemm_scratch((size_t) chunk), ok);
+    void* ws = o.take<uint8_t>(gemm_ws((size_t) chunk), ok);
+    if (ok) m.gemm.rebind(gs, gemm_scratch((size_t) chunk), ws, gemm_ws((size_t) chunk));
     if (!ok || !carve((size_t) chunk, &o)) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
@@ -559,6 +583,8 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
+void Prefill::set_resident_layout(bool on) { g_resident_layout = on; }
+int64_t Prefill::resident_layout_max() { return krater_lean() && fp4_every_layer() ? std::min<int64_t>(krater_group_max(), stream_all_min() - 1) : 0; }
 void Prefill::set_ring_depth(int slots) { g_ring_depth = std::max(STAGE + 1, std::min(slots, kPrefillRingDeep)); }
 int Prefill::ring_depth() const { return impl_->ring; }
 double Prefill::pinned_share() { return g_pinned_share; }
@@ -572,8 +598,8 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     bool ok = true;
     Alloc o;
     o.count_only = true;
-    o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
-    o.take<uint8_t>(GEMM_WS, ok);
+    o.take<uint16_t>((size_t) gemm_scratch((size_t) chunk), ok);
+    o.take<uint8_t>(gemm_ws((size_t) chunk), ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
     // `carve`'s order, buffer for buffer: R, inj, the row scales, mixed, mixed_bf, mixed_h, bo, steps, the int8
     // activations (the other hyper-connection rows live in the region).
@@ -591,14 +617,17 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
-    const int dq_slots = default_dq_slots();
+    const int dq_slots = dq_slot_count();
     for (int i = 0; i < dq_slots; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();
         o.take<int32_t>(T * K, ok);
+        if (krater_group_scratch(T) > 0) o.take<uint8_t>(krater_group_scratch(T), ok);
         o.take<int32_t>((size_t) (2 * (g.n_expert + g.n_expert / MMQ_GROUP + 2)), ok);
-        o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
-        o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
+        if (!g_resident_layout) {
+            o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
+            o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
+        }
     }
     for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     f(T * N);
@@ -622,8 +651,8 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
     o.base = reinterpret_cast<uint8_t*>(uint64_t{1} << 20);   // never dereferenced
     o.cap = cap;
     o.owned = &m.owned;
-    o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
-    o.take<uint8_t>(GEMM_WS, ok);
+    o.take<uint16_t>((size_t) gemm_scratch((size_t) chunk), ok);
+    o.take<uint8_t>(gemm_ws((size_t) chunk), ok);
     ok = p.carve((size_t) chunk, &o) && ok;
     // the hc read that ends a MoE half sums the combine's inputs while it writes the row scales and the normed rows'
     // image: those must not alias them

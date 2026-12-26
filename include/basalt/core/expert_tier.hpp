@@ -44,6 +44,9 @@ namespace basalt::core {
 struct ExpertTierSpec {
     /// One layer's experts: a blob is [gate | up | down] and the layers' blobs are laid out one expert after another from
     /// `offset` in the experts section.
+    /// Krater: hold every expert's down matrix in the column form (kernels/mxfp4_col.hpp), a gateless MXFP4 model's whose card
+    /// and CPU have the products for it (ExpertTier::down_by_cols says whether they do; no expert may stay in the file).
+    bool down_by_cols = false;
     struct Layer {
         int gu_type = 0, d_type = 0;
         uint64_t offset = 0, blob_bytes = 0;
@@ -51,6 +54,7 @@ struct ExpertTierSpec {
         float gate_softcap = 0;   ///< > 0: SiTU-GLU softcap on gate (cg * tanh(g/cg) * sigmoid(g))
         float up_softcap = 0;     ///< > 0: SiTU-GLU softcap on up (cu * tanh(u/cu))
         bool gelu = false;        ///< the GELU gate (tanh form) in place of the SwiGLU
+        float relu2_cap = 0;      ///< Krater: > 0: no gate, a blob is [up | down], h = relu(c tanh(u / c))^2
         /// v8: optional per-expert types, relative offsets inside the layer, and exact blob sizes. Empty for uniform.
         std::vector<int> expert_gu_type{}, expert_up_type{}, expert_d_type{};
         std::vector<uint64_t> expert_offset{}, expert_bytes{};
@@ -106,6 +110,15 @@ struct ExpertTierSpec {
     /// same total), for a model whose layers miss at different rates. Empty: every layer the same, the way the first model
     /// ran them. Main card homes are always the same in every layer.
     std::vector<float> layer_weights;
+    /// Krater: the slots beside the homes go to this layer first, until the card holds all of its experts; the rest evenly.
+    /// For a drafter's block, whose experts off the card count as zero. -1: evenly.
+    int ext_first_layer = -1;
+    /// Krater: at most this many of them for ext_first_layer; -1: until the card holds all of its experts.
+    int ext_first_most = -1;
+    /// Krater: what is left of the slots beside the homes in these proportions (one weight per layer, ext_first_layer's unused).
+    /// The homes are the same in every layer, but a window waits for the CPU only where many experts are missing at once: the
+    /// copies belong to those layers. Empty: evenly.
+    std::vector<float> ext_weights;
     /// The main card keeps its homes whatever room RAM has: for a model whose prompts stage the RAM experts on the card
     /// and never borrow its slots. False: where RAM is roomy the card holds copies only, which a long prompt borrows.
     bool keep_homes = false;
@@ -214,6 +227,12 @@ public:
     /// allocated); `grow` opens the planned slots beside the base arena again once they are free, with the experts a
     /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
     void shrink();
+    /// Krater: a tier with homes keeps the prompt path's room free beside them, gigabytes that nothing uses while decoding.
+    /// fill_idle opens copies in all of it but `leave` bytes above the floor (after everything else the start allocates)
+    /// and returns their bytes; borrow_ext hands that one block to a prompt (its experts leave the card, every one is in
+    /// RAM), and grow() takes it back and fills it with what it held. Nothing is allocated or freed in between.
+    uint64_t fill_idle(uint64_t leave);
+    bool borrow_ext(uint8_t*& base, size_t& bytes);
     void grow();
     /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
     /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any
@@ -310,6 +329,17 @@ public:
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
+    /// What `locate` and `host_blob` answered from at a caller's last look.
+    struct Places {
+        std::vector<int32_t> res, ram, phys;
+        const uint8_t* at[2] = {};
+        int64_t live[2] = {}, base = 0, file = 0;
+    };
+    /// Krater: the experts (layer * n_expert + e) whose place may differ from the last look go into `which`, and `seen` follows. False:
+    /// the slots themselves moved (or it is the first look), every expert may. Exact and a few microseconds, where asking `locate` for
+    /// each of 14,848 experts takes 180. Main card and RAM only (with
+    /// second cards always false), and slots of one size.
+    bool places_moved(Places& seen, std::vector<int32_t>& which) const;
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
@@ -334,10 +364,12 @@ public:
     /// The pool itself, shared: a second tier opens with ExpertTierSpec::shared_pool set to this and joins it (the
     /// split's two cards run one CPU worker budget).
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
+    /// The experts' down matrices are held in the column form (ExpertTierSpec::down_by_cols), on the card as in RAM.
+    bool down_by_cols() const { return by_cols_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
 
     /// The VRAM slots open now, every layer's.
-    int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
+    int64_t slots() const { return live_base() + (ext_per_layer_ ? ext_lo_.back() : 0); }
     /// The experts the GPUs hold now: the main card's (the caller's device) and each second card's slots and the VRAM their
     /// slots take; and the slots' sum, what the engine reports as its expert slots.
     struct CardSlots { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
@@ -438,6 +470,9 @@ private:
     /// Fills each layer's empty slots with its recall_ experts, then with `ranked_too` the profile's order, and waits for
     /// the copies (a placement the next lookup sees whatever the timing).
     void restore(bool ranked_too);
+    void grow_once();     // grow() with a block of ext_n_ slots a layer, or none
+    bool idle_ = false;   // ext_ came from fill_idle
+    bool bulk_ = false;   // restore() is at work: claim() copies whole experts without an event each, land_all() waits for the stream
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
     /// Whether `layer` carries per-expert formats/sizes (from ExpertTierSpec::Layer or global expert_layout).
     bool has_per_expert(int layer) const;
@@ -458,7 +493,7 @@ private:
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
-    uint64_t slot_total() const { return (uint64_t) (base_slots() + (int64_t) n_layers_ * ext_per_layer_); }   ///< slot numbers in use
+    uint64_t slot_total() const { return (uint64_t) (base_slots() + (ext_per_layer_ ? ext_lo_.back() : 0)); }   ///< slot numbers in use
     /// Copies (layer, e) from `src` into the least recently used free slot of the layer; the slot, or -1. With `homes_too`
     /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
@@ -513,7 +548,12 @@ private:
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
     void keep_hottest(const std::vector<int64_t>& keep);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
-    int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
+    int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_` (their mean, with ext_first_layer)
+    std::vector<int64_t> ext_lo_;           ///< [layer] its first slot in `ext_`, and the total behind them
+    bool ext_out_ = false;                  ///< Krater: a prompt works in `ext_`'s memory (borrow_ext), no slot of it is in use
+    int64_t ext_at(int l) const { return base_slots() + (ext_per_layer_ ? ext_lo_[(size_t) l] : 0); }
+    int64_t ext_len(int l) const { return ext_per_layer_ ? ext_lo_[(size_t) l + 1] - ext_lo_[(size_t) l] : 0; }
+    void split_ext(int64_t n);              ///< ext_lo_ for `n` slots a layer
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass
     std::chrono::steady_clock::time_point ram_t0_{};
     int64_t ext_n_ = 0;                     ///< the slots per layer `grow` opens in `ext_`: planned at the start (and by replan)
@@ -584,6 +624,7 @@ private:
     core::policy::PeerBlocks blocks_;             ///< card c holds the second-card homes of layers [lo[c], hi[c])
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
+    bool by_cols_ = false;
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_at_;   ///< v8: [layer * n_expert + expert], empty for a uniform model
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split

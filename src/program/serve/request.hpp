@@ -166,6 +166,8 @@ protected:
     Flow parse();
     Flow prepare_prompt();
     virtual Flow prepare_image() = 0;
+    /// `respell_prompt` moved the pictures: their rows go to the positions now in `req_imgs` (same order).
+    virtual void media_moved() {}
     /// Once the prompt is known and fits the context: the room its slot's KV takes (Flow::next: the request does not run now).
     virtual Flow admit_room() { return Flow::proceed; }
     /// `ppl=K`: opens chunk K of the gate's base, with at most `most_rows` scored per window; `score=N`: the request's

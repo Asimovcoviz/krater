@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 
 namespace basalt::core {
 namespace {
@@ -74,12 +75,14 @@ bool CapturedGraph::end(void* stream, std::string& err) {
     return true;
 }
 
-bool CapturedGraph::launch(void* stream, std::string& err) const {
+bool CapturedGraph::launch(void* stream, std::string& err, bool timed) const {
     if (!exec_) { err = "launch: not recorded"; return false; }
     // replay only: a capture goes through begin/end with the launches of its body, never through here
     window_clock::Timer t(window_clock::Part::launch);
     cudaError_t e = cudaGraphLaunch(exec_, (cudaStream_t) stream);
     if (e != cudaSuccess) return fail(err, "cudaGraphLaunch", e);
+    static const bool always = std::getenv("BASALT_KRATER_GRAPHEVENT") != nullptr;   // Krater: as before
+    if (!timed && !always) return true;
     e = cudaEventRecord(done_, (cudaStream_t) stream);
     if (e != cudaSuccess) return fail(err, "cudaEventRecord", e);
     return true;
@@ -144,7 +147,7 @@ bool GraphRegistry::launch(LayerType type, int n_tokens, int timeout_ms, std::st
         err = buf;
         return false;
     }
-    if (!g->launch(stream_, err)) return false;
+    if (!g->launch(stream_, err, true)) return false;
     if (!g->wait_ms(timeout_ms)) { err = "launch: timed out waiting for the graph to complete"; return false; }
     return true;
 }

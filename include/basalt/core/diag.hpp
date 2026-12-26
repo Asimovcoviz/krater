@@ -1,6 +1,7 @@
 // include/basalt/core/diag.hpp - the engine's diagnostic switches, set from the command line before any work starts.
 #pragma once
 
+#include <cstdlib>
 #include <map>
 #include <string>
 
@@ -24,7 +25,11 @@ struct Diag {
 };
 
 inline Diag& diagnostics() {
-    static Diag d;
+    static Diag d = [] {
+        Diag x;
+        if (const char* f = std::getenv("BASALT_KRATER_DRAFT_LOG")) x.draft_log = f;   // --draft-log of an engine a config starts
+        return x;
+    }();
     return d;
 }
 

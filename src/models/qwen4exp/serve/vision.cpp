@@ -79,6 +79,16 @@ bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e)
     return true;
 }
 
+bool Engine::vis_window(int b, int64_t need_end, std::string& e) {
+    if (mrope_host.empty() || vis_slot[(size_t) b].range == 0) return true;
+    const SlotVision& sv = vis_slot[(size_t) b];
+    const int64_t have = std::min(sv.dirty_from, sv.uploaded_to);
+    if (have < need_end)
+        basalt::log::info("basalt serve", "image positions of slot %d: %lld of %lld filled before a window, filling", b,
+                          (long long) have, (long long) need_end);
+    return vis_ensure(b, need_end, true, e);
+}
+
 bool Engine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& e) {
     if (mrope_host.empty()) return true;
     SlotVision& sv = vis_slot[(size_t) b];

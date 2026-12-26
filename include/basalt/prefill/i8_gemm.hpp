@@ -38,6 +38,8 @@ struct Segment {
     bool planes = false;
 };
 constexpr int kMaxSegments = 5;
+/// Krater (gfx11): up to this many tokens the products run in krater_gemm.cuh (0: never, -1: where they are faster, the default; BASALT_KRATER_GEMM sets it too).
+void krater_gemm_max(int64_t tokens);
 /// dst[t][r] (=, or += with Add) = s_a[t] s_w[r] sum_k W[r][k] A[t][k], for t < tokens, for up to kMaxSegments weights
 /// sharing the activations `act` (a plane of `tokens` rows of w_cols values, w_cols a multiple of 128), in one launch.
 /// `ws` (ws_bytes, may be null): device scratch for a split-K product (the splits' int32 sums of every segment, then one

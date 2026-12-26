@@ -171,6 +171,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const Clock::time_point run0 = Clock::now();
+    KraterTime::stamp(KraterTime::kWindow, cs_);
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(last_cap_)], cs_);
     if (le != cudaSuccess) {
         if (dm) { release_gpu_waits(5000); (void) peer_released(); }
@@ -251,8 +252,10 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     // tail instead of following its wait (the stream orders them; a window that fails is discarded whole, its picks with it)
     const bool tail_sample = le_ >= g.n_layers;
     if (tail_sample && !sample_rows(R, err, false)) return false;
+    KraterTime::stamp(KraterTime::kWindowEnd, cs_);
+    kr_window_.mark(cs_);
     progress_at("verify batch: waiting for the GPU to finish the window", R);
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    const cudaError_t se = kr_window_.wait(cs_);
     ms_stage_run += ms_since(run0);
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
@@ -306,6 +309,7 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
     order_after_commit();
     // the tables, indexer and PLE commits go out on the window's stream, so the drafts behind them wait only for these;
     // the GDN commit follows on the commit stream and runs beside the drafts (commit_slots_end joins it)
+    KraterTime::stamp(KraterTime::kCommit, cs_);
     const cudaError_t le = cudaGraphLaunch(commit_bm_[last_cap_], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
     if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess || cudaStreamWaitEvent(cm_, ev_commit_go_, 0) != cudaSuccess) {
@@ -315,6 +319,7 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
     const cudaError_t ge = cudaGraphLaunch(commit_gm_[last_cap_], cm_);
     if (ge != cudaSuccess) { err = std::string("verify: batch GDN commit launch: ") + cudaGetErrorString(ge); return false; }
     if (cudaEventRecord(commit_done_, cm_) != cudaSuccess) { err = "verify: batch GDN commit event failed"; return false; }
+    kr_commit_.mark(cm_);
     commit_pending_ = true;
     // (the PLE history the commit leaves is known from the tokens: it advances now, the graph runs beside the caller)
     if (ple_stage())
@@ -333,8 +338,10 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
 bool Verifier::commit_slots_end(std::string& err) {
     const OnDevice on_device(device_);
     commit_pending_ = false;
-    if (cudaStreamWaitEvent(cs_, commit_done_, 0) != cudaSuccess) { err = "verify: batch commit join failed"; return false; }
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    // (polled: the commit and the drafts are both through on the host's own evidence, nothing is queued on cs_)
+    const bool polled = kr_commit_.marked();
+    if (!polled && cudaStreamWaitEvent(cs_, commit_done_, 0) != cudaSuccess) { err = "verify: batch commit join failed"; return false; }
+    const cudaError_t se = polled ? kr_commit_.wait(cm_) : cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
     ms_commit += ms_since(commit_t0_);
     return next_ == nullptr || next_->commit_slots(commit_next_keep_.empty() ? nullptr : commit_next_keep_.data(), err);

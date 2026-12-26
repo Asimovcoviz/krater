@@ -1,6 +1,7 @@
 // src/program/serve/request_finish.cpp - request complete operations.
 #include "prompt_parts.hpp"
 #include "request.hpp"
+#include "basalt/core/card_alive.hpp"
 
 namespace basalt::program::serve {
 
@@ -124,6 +125,7 @@ Flow Request::complete() {
         std::printf("ERR an adaptive refill failed\n");
         return Flow::error;
     }
+    basalt::core::card_alive(true, "the end of a request");
     if (!runtime_.batch_on()) runtime_.stats_peer_slots();
     if (cancelled)
         std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);

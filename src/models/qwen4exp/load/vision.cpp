@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
@@ -182,6 +183,8 @@ int vision(Context& context) {
     // ---- --vision: the image encoder's weights staged in pinned host memory, its stream and product handle made,
     // and one full-size encode run in a temporary region (the product library loads its kernels on first use), all
     // before the expert cache is sized: afterwards the encoder holds no VRAM until an ENC borrows cache slots
+    // LOCAL PATCH: the pack goes to the file cache meanwhile; the loader then reads it from RAM
+    basalt::platform::read_ahead(o.model);
     basalt::vision::CudaEncoder vis_enc;
     const int vis_max_tokens = vision_geometry().max_tokens;
     if (o.vision_in_engine && o.serve) {
@@ -194,19 +197,26 @@ int vision(Context& context) {
             return 1;
         }
         mp.release();
+        const auto t1 = Clock::now();
         void* tmp = nullptr;
         const size_t tmp_bytes = vis_enc.arena_bytes(vis_max_tokens);
         if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, vis_max_tokens, verr)) {
             basalt::log::error("basalt generate", "the image encoder warm-up: %s", verr.empty() ? "out of device memory" : verr.c_str());
             return 1;
         }
-        const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
+        // LOCAL PATCH: 512 x 512 loads the same kernels; upstream's 2048 x 2048 computes for 7.7 s on this card
+        constexpr int kWarmSide = 512;
+        const basalt::vision::Image gray{kWarmSide, kWarmSide, std::vector<uint8_t>((size_t) kWarmSide * kWarmSide * 3, 128)};
         const basalt::vision::Geometry geo = vision_geometry();
         const basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);
         std::vector<float> planar, patches, out;
         basalt::vision::normalize_planar(basalt::vision::to_canvas(gray, sz), planar);
         basalt::vision::patchify(planar, sz, geo, patches);
+        const auto t2 = Clock::now();
         const bool warm = vis_enc.encode(patches, sz, out);
+        const auto sec = [](auto d) { return std::chrono::duration<double>(d).count(); };
+        basalt::log::info("basalt serve", "image encoder start: weights %.1f s, room and test image %.1f s, first encode %.1f s",
+                          sec(t1 - t0), sec(t2 - t1), sec(Clock::now() - t2));
         vis_enc.detach();
         cudaFree(tmp);
         if (!warm) {

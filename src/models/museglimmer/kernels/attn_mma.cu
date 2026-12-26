@@ -83,7 +83,12 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
 #if defined(__HIPCC__)
 constexpr int kHipKLd = HD + 8;       // 136 halves, 16B-aligned
 constexpr int kHipVLd = kDecKeys + 8; // 24 halves, 16B-aligned
-constexpr size_t kHipSmemBytes = (size_t) (kDecKeys * kHipKLd + HD * kHipVLd) * 2; // 10,496 B
+// Krater: then the block's queries, two fp16 terms of 16 rows a group (held in registers they were 128 of a lane's 256, and the
+// kernel spilled, which matrix-unit kernels on gfx11 do not survive)
+constexpr size_t kHipTileBytes = (size_t) (kDecKeys * kHipKLd + HD * kHipVLd) * 2; // 10,496 B
+constexpr size_t kHipQueryBytes = (size_t) 2 * 16 * kHipKLd * 2;                  // 8,704 B a group
+template <int RG>
+constexpr size_t kHipSmemBytes = kHipTileBytes + RG * kHipQueryBytes;
 
 template <int RG, int KF>
 __global__ void __launch_bounds__(RG * 32, 2) attn_mma_hip_kernel(MmaArgs a, int rows) {
@@ -129,7 +134,11 @@ __global__ void __launch_bounds__(RG * 32, 2) attn_mma_hip_kernel(MmaArgs a, int
     const int t0 = kmin / kDecKeys, t1 = kmax / kDecKeys;
 
     // Two-term fp16 queries to preserve fp32 query precision.
+#if defined(__gfx1200__) || defined(__gfx1201__)
     vf16 qf[KS], ql[KS];
+#else
+    __half* Qt = reinterpret_cast<__half*>(sm + kHipTileBytes + (size_t) rg * kHipQueryBytes);
+#endif
     const float* q_ptr = a.q + ((size_t) rrow * sh.n_head + rhead) * HD;
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) {
@@ -153,24 +162,19 @@ __global__ void __launch_bounds__(RG * 32, 2) attn_mma_hip_kernel(MmaArgs a, int
         __builtin_memcpy(&qf[ks], qh, 16);
         __builtin_memcpy(&ql[ks], qlo, 16);
 #else
-        __half2 qh[8], qlo[8];
-        if (rok) {
-            const float* qp = q_ptr + ks * 16;
+        if (half == 0) {   // a lane a row
+            __half2 qh[8], qlo[8];
 #pragma unroll
             for (int u = 0; u < 8; ++u) {
-                const float2 v = *reinterpret_cast<const float2*>(qp + 2 * u);
+                const float2 v = rok ? *reinterpret_cast<const float2*>(q_ptr + ks * 16 + 2 * u) : make_float2(0.f, 0.f);
                 const __half2 hi = __floats2half2_rn(v.x, v.y);
                 const float2 hv = __half22float2(hi);
                 qh[u] = hi;
                 qlo[u] = __floats2half2_rn(v.x - hv.x, v.y - hv.y);
             }
-        } else {
-            const __half2 z = __floats2half2_rn(0.f, 0.f);
-#pragma unroll
-            for (int u = 0; u < 8; ++u) qh[u] = qlo[u] = z;
+            __builtin_memcpy(Qt + (size_t) l_row * kHipKLd + ks * 16, qh, 32);
+            __builtin_memcpy(Qt + (size_t) (16 + l_row) * kHipKLd + ks * 16, qlo, 32);
         }
-        __builtin_memcpy(&qf[ks], qh, 32);
-        __builtin_memcpy(&ql[ks], qlo, 32);
 #endif
     }
 
@@ -220,7 +224,7 @@ __global__ void __launch_bounds__(RG * 32, 2) attn_mma_hip_kernel(MmaArgs a, int
     const auto load_tile = [&](int tile) {
         constexpr int per_row = HD / 8; // 16
         constexpr int kItems = (kDecKeys * per_row) / kThreads; // 8 for RG=1, 2 for RG=4
-#pragma unroll
+#pragma clang loop unroll(disable)
         for (int u = 0; u < kItems; ++u) {
             const int x = tid + u * kThreads;
             const int j = x / per_row, c = x - j * per_row;
@@ -294,8 +298,15 @@ __global__ void __launch_bounds__(RG * 32, 2) attn_mma_hip_kernel(MmaArgs a, int
             const uint4 kpair[2] = {*reinterpret_cast<const uint4*>(kp), *reinterpret_cast<const uint4*>(kp + 8)};
             vf16 kf;
             __builtin_memcpy(&kf, kpair, 32);
-            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, qf[ks], s);
-            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, ql[ks], s);
+            const auto query = [&](int at) {
+                const __half* qp = Qt + (size_t) (at + l_row) * kHipKLd + ks * 16;
+                const uint4 pair[2] = {*reinterpret_cast<const uint4*>(qp), *reinterpret_cast<const uint4*>(qp + 8)};
+                vf16 f;
+                __builtin_memcpy(&f, pair, 32);
+                return f;
+            };
+            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, query(0), s);
+            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, query(16), s);
 #endif
         }
 
@@ -473,10 +484,10 @@ __global__ void __launch_bounds__(RG * 32, 2) attn_mma_hip_kernel(MmaArgs a, int
 
 template <int RG, int KF>
 void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
-    static_assert(kHipSmemBytes <= 64 * 1024, "fits in 64 KiB LDS");
+    static_assert(kHipSmemBytes<RG> <= 64 * 1024, "fits in 64 KiB LDS");
     const auto kernel = attn_mma_hip_kernel<RG, KF>;
-    (void) cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kHipSmemBytes);
-    bk::launch_pdl(kernel, grid, dim3(RG * 32), kHipSmemBytes, st, a, rows);
+    (void) cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kHipSmemBytes<RG>);
+    bk::launch_pdl(kernel, grid, dim3(RG * 32), kHipSmemBytes<RG>, st, a, rows);
 }
 #else
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }

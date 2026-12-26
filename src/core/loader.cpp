@@ -1,4 +1,5 @@
 // src/core/loader.cpp - see loader.hpp.
+#include "basalt/kernels/mxfp4_col.hpp"
 #include "basalt/core/loader.hpp"
 
 #include "basalt/core/load_progress.hpp"
@@ -35,6 +36,7 @@ uint64_t scaled(uint64_t count, uint64_t x, uint64_t bytes) {
 
 void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
     switch (conv) {
+        case Conv::TailCols:   // put() below has the item's widths
         case Conv::Copy: std::memcpy(out, src, (size_t) n); break;
         case Conv::Bf16High:   // the high half of the f32 image is the bf16 encoding
             for (uint64_t i = 0; i < n / 4; ++i) std::memcpy(out + i * 2, src + i * 4 + 2, 2);
@@ -80,6 +82,13 @@ void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
             break;
         }
     }
+}
+
+void put(const LoadItem& it, const uint8_t* src, uint64_t n, uint8_t* out) {
+    if (it.conv != Conv::TailCols) return convert(it.conv, src, n, out);
+    std::memcpy(out, src, (size_t) it.keep);   // a whole item (run checks it)
+    const size_t row = (size_t) (it.cols / 32) * 17;
+    kernels::mxfp4_rows_to_cols(src + it.keep, (int) ((n - it.keep) / row), (int) it.cols, out + it.keep);
 }
 
 uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, for a block format)
@@ -172,7 +181,7 @@ void LoadPlan::add(LoadItem it) {
         // only host items join: two device allocations that happen to touch are still two (one copy cannot span them)
         const bool same_dst = p.host != nullptr && it.host != nullptr && p.host + out == it.host;
         const bool same_src = p.from == nullptr && it.from == nullptr && p.file == it.file && p.off + p.bytes == it.off;
-        if (same_src && same_dst && p.conv == it.conv && p.part == it.part) {
+        if (same_src && same_dst && p.conv == it.conv && it.conv != Conv::TailCols && p.part == it.part) {
             p.bytes += it.bytes;
             p.count += it.count;
             return;
@@ -430,11 +439,11 @@ struct Loader::Impl {
         if (it == files.end()) {
             FileHandle f;
             if (file.fd >= 0) {
-                f.direct = platform::open_unbuffered(file.fd);
+                f.direct = platform::load_cached() ? -1 : platform::open_unbuffered(file.fd);   // LOCAL PATCH: see read_ahead
                 f.buffered = file.fd;
                 f.owns_buffered = false;
             } else {
-                f.direct = platform::open_unbuffered(file.path);
+                f.direct = platform::load_cached() ? -1 : platform::open_unbuffered(file.path);   // LOCAL PATCH: see read_ahead
                 f.buffered = platform::open_fd_utf8(file.path);
             }
             if (f.direct < 0 && f.buffered < 0) {
@@ -531,6 +540,11 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         if (it.from_device >= 0 && it.conv != Conv::Copy) { err = "load plan: a device source is copied as is"; return false; }
         if (file_src && (it.file < 0 || it.file >= (int) handles.size())) { err = "load plan: an item names no file"; return false; }
         if (it.bytes % conv_unit(it.conv) != 0) { err = "load plan: a converted range is not whole elements"; return false; }
+        if (it.conv == Conv::TailCols && (it.cols == 0 || it.cols % 32 != 0 || it.keep > it.bytes || it.bytes > kChunk / 4 ||
+                                          (it.bytes - it.keep) % ((uint64_t) (it.cols / 32) * kernels::kColCell) != 0)) {
+            err = "load plan: a matrix by columns is not whole stripes of one piece";
+            return false;
+        }
         for (const int d : {it.dev != nullptr ? it.device : -1, it.from_device})
             if (d >= 0) {
                 any_dev = true;
@@ -726,7 +740,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                                                                  (size_t) t.len, ds->stream);
                 if (e != cudaSuccess) { fail(std::string("copy from device ") + std::to_string(it.from_device) + ": " + cudaGetErrorString(e)); break; }
             } else if (it.host != nullptr && it.from != nullptr) {   // host memory to host memory
-                convert(it.conv, it.from + t.off, t.len, it.host + out_off);
+                put(it, it.from + t.off, t.len, it.host + out_off);
             } else if (it.host != nullptr) {
                 uint8_t* dst = it.host + out_off;
                 const FileHandle& f = *handles[(size_t) it.file];
@@ -736,7 +750,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                     const int s = take_slot();
                     const uint8_t* src = read_staged(f, w.slot[s].raw, pos, t.len, m.buffered_bytes);
                     if (src == nullptr) { fail("short read at file offset " + std::to_string(pos)); break; }
-                    convert(it.conv, src, t.len, dst);
+                    put(it, src, t.len, dst);
                 }
             } else {
                 DevState* ds = dev_state(it.device);
@@ -748,7 +762,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                     if (src == nullptr) { fail("short read at file offset " + std::to_string(pos)); break; }
                 }
                 if (it.conv != Conv::Copy) {
-                    convert(it.conv, src, t.len, w.slot[s].out);
+                    put(it, src, t.len, w.slot[s].out);
                     src = w.slot[s].out;
                 }
                 const cudaError_t e = cudaSetDevice(it.device) != cudaSuccess

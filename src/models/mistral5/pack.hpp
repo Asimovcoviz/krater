@@ -41,6 +41,7 @@ struct Geometry {
     float routed_scale = 1.f, clamp = 16.f;
     // MTP
     int mtp_layers = 0, mtp_depth = 0;
+    bool mtp_fuse = false;   // Krater: a retrained MTP block that also reads the inputs of two mixers (kFuseTaps), see mtp_weights
     // vision
     bool vision = false;
     int v_layers = 0, v_width = 0, v_ff = 0, v_heads = 0, v_patch = 0, v_image = 0, v_merge = 0;

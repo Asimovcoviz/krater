@@ -1,4 +1,5 @@
 // src/core/head_draws.cpp - a request's logit bias, the masked redraw of a row and the rows' log probabilities.
+#include "basalt/core/redraw_seed.hpp"
 #include "basalt/core/head_draws.hpp"
 
 #include "basalt/kernels/logprobs.hpp"
@@ -51,6 +52,7 @@ bool HeadDraws::redraw(const HeadRows& h, int row, kernels::SamplerParams sp, co
     sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
     sp.allow_mask = mask ? d_mask_ : nullptr;
     sp.counter += (uint64_t) row;
+    sp.seed = redraw_seed(sp.seed, mask, bias, n_vocab_);   // Krater: not the number whose pick was refused
     if (reserve_wide && !sp.greedy && sp.temperature > 0.f &&
         kernels::sampler_list_len(sp.top_k, n_vocab_) > kernels::kSamplerNarrowMax &&
         !kernels::sampler_wide_reserve(n_vocab_, h.stream)) {

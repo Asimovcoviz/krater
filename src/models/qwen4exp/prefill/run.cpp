@@ -1,3 +1,4 @@
+#include "basalt/core/krater_pp.hpp"
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -27,6 +28,7 @@ bool Prefill::Run::execute() {
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     owner.rows_in_place_ = false;
+    core::pp::mark("run_ctor");
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
@@ -51,6 +53,7 @@ bool Prefill::Run::execute() {
         Chunk chunk(*this, c0);
         if (!chunk.execute()) return false;
         const int flow = chunk.finish();
+        core::pp::mark("chunk_finish", m.cs);
         if (flow < 0) return false;
         if (flow > 0) break;
     }
@@ -75,6 +78,7 @@ bool Prefill::Run::finish() {
                                  basalt::core::exp_flag("qsa_select_3x", 0) == 0;
     if (tp_check) log_two_pass_counts(m.cs);
     owner.stats_.ms_total += ms_since(t_start);
+    core::pp::mark("run_finish");
     return true;
 }
 
@@ -82,11 +86,14 @@ bool Prefill::Run::Chunk::execute() {
     core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);
     ++owner.stats_.chunks;
     if (!inputs()) return false;
+    core::pp::mark("inputs", m.cs);
     if (!start_stream()) return false;
+    core::pp::mark("start_stream", m.cs);
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
     for (int64_t l = LB; l < LE; ++l) {
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         if (!layer(l)) return false;
+        core::pp::mark("hc_write", m.cs);
         if (c0 == 0) {   // this run's first chunk: c0 is the offset within it, pos0 the absolute one
             static const bool per_layer = [] {
                 const char* v = std::getenv("BASALT_PREFILL_CHECKPOINT");

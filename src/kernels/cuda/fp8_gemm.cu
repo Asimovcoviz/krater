@@ -7,6 +7,7 @@
 #include "basalt/gpu/hip_mma.cuh"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/silu.cuh"
+#include "../../prefill/krater_gemm.cuh"
 
 #include <cmath>
 #include <cstdlib>
@@ -837,6 +838,11 @@ void fp8_a8_quantize_f32(const float* x, int k, int tokens, std::uint8_t* codes,
 
 void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
     check_hip(g);
+    if (const auto s = basalt::prefill::krater::gemm_shape(g.rows, g.k, g.tokens, true); s.m > 0) {
+        basalt::prefill::krater::gemm_launch<true>(s, g.w, g.w_scales, g.rows, g.k, g.x, g.x_scales, g.tokens, y, g.rows, 2, stream);
+        if (cudaGetLastError() != cudaSuccess) { basalt::log::error("basalt", "krater gemm failed"); std::abort(); }
+        return;
+    }
     if (fp8_is_gfx12() && g.tokens >= 64 && g.rows >= 64) {
         const dim3 grid((g.rows + 127) / 128, (g.tokens + 127) / 128);
         fp8_a8_gemm_wmma_gfx12_kernel<0><<<grid, 256, 0, (cudaStream_t) stream>>>(
@@ -855,6 +861,11 @@ void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
 
 void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
     check_hip(g);
+    if (const auto s = basalt::prefill::krater::gemm_shape(g.rows, g.k, g.tokens, true); s.m > 0) {
+        basalt::prefill::krater::gemm_launch<true>(s, g.w, g.w_scales, g.rows, g.k, g.x, g.x_scales, g.tokens, y, g.rows, 0, stream);
+        if (cudaGetLastError() != cudaSuccess) { basalt::log::error("basalt", "krater gemm failed"); std::abort(); }
+        return;
+    }
     if (fp8_is_gfx12() && g.tokens >= 64 && g.rows >= 64) {
         const dim3 grid((g.rows + 127) / 128, (g.tokens + 127) / 128);
         fp8_a8_gemm_wmma_gfx12_kernel<1><<<grid, 256, 0, (cudaStream_t) stream>>>(

@@ -2,6 +2,7 @@
 #include "basalt/spec/draft_policy.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace basalt::spec {
 namespace {
@@ -11,7 +12,9 @@ namespace {
 // `kShape` sits on the CPU-spilled MoE curve; `kResidentRow` is the flatter Tensor Core slope when all weights stay on card.
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
                                                     3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4};
-constexpr double kResidentRow = 0.14;
+// (Krater: 0.098 measured on an RX 7900 XTX, 7.35 ms for one row and 0.72 for each further one)
+const double kResidentRow = [] { const char* v = std::getenv("BASALT_KRATER_ROW"); return v != nullptr ? std::atof(v) : 0.098; }();
+
 // A round's cost is scale x base(size): the scale follows every round fast (the context grows, the tiers move, a
 // request's first windows run cold), each size's base follows its own rounds slowly, so the costs of sizes not taken
 // lately move with the ones taken
@@ -197,6 +200,25 @@ int DraftPolicy::window(const float* chance, int n) const {
         if (joint >= kProbeChance) ++best_t;
     }
     return best_t;
+}
+
+int DraftPolicy::window_drawn(const float* chance, int n, int horizon) const {
+    const int most = std::clamp(std::max(n, horizon) + 1, 1, max_t_), have = std::min(n + 1, most);
+    double e = 1.0, all = 1.0;
+    int t = 1;
+    for (; t < have; ++t) {   // the window has t rows: does draft t - 1 go in?  the drafts after it count like it
+        const double c = chance_rate(chance[t - 1]), stop = e / cost_ms(t);
+        double a = all, f = e, go = 0.0;
+        for (int u = t + 1; u <= most; ++u) {
+            a *= c;
+            f += a;
+            go = std::max(go, f / cost_ms(u));
+        }
+        all *= c;
+        if (go <= stop && !(unmeasured(t + 1) && all >= kProbeChance)) break;
+        e += all;
+    }
+    return t;
 }
 
 // window()'s choice with draft j's chance known and the later ones at best_rate(): the windows without draft j are

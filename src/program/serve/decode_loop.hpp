@@ -77,9 +77,20 @@ Flow Request::decode_loop(B& b) {
                     const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, max_new - produced_n - 1));
                     const bool allow_extend = from_sfx || req_sp.greedy || req_temperature <= 0.0f;
                     const int max_extend_kept = allow_extend ? b.grammar_extend_limit(n_in, from_sfx, sfx_match) : 0;
+                    // KRATER: a drawn draft the grammar refuses stays as the window's last row (batch_round.cpp slot_window_begin)
+                    const int own_draws = b.own_draws(n_in);
+                    const std::vector<int32_t> draws(window.begin() + 1, window.begin() + 1 + own_draws);
                     const auto gr = gguard->refine_drafts(window.data() + 1, n_in, cap, b.can_grammar_draft(),
                                                           allow_extend, true, max_extend_kept);
-                    if (gr.pruned || gr.added) {
+                    if (gr.kept < own_draws) {
+                        std::copy(draws.begin(), draws.end(), window.begin() + 1);
+                        if (gr.kept + 1 < n_in) {
+                            T = gr.kept + 2;
+                            from_grammar = true;
+                            if (!from_sfx) n_neural = gr.kept + 1;
+                            b.note_grammar_draft(true, false);
+                        }
+                    } else if (gr.pruned || gr.added) {
                         T = gr.n + 1;
                         from_grammar = true;
                         if (!from_sfx) n_neural = gr.kept;

@@ -16,6 +16,8 @@
 #endif
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #if defined(BASALT_BACKEND_HIP)
 namespace basalt::kernels::q8mma {
@@ -25,6 +27,7 @@ struct Segs {
     int n;
 };
 using v8bf16 = __bf16 __attribute__((ext_vector_type(8)));
+using v16bf16 = __bf16 __attribute__((ext_vector_type(16)));
 using v8f32  = float  __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ float bf16_lo_f32(uint32_t pair) { return __uint_as_float(pair << 16); }
 __device__ __forceinline__ float bf16_hi_f32(uint32_t pair) { return __uint_as_float(pair & 0xFFFF0000u); }
@@ -103,13 +106,14 @@ q8_gemv_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
         }
     }
 }
-// Native gfx1201 BF16 WMMA v2 kernel for T > 8:
+// Native BF16 WMMA kernel for T > 8 (gfx12's v2 instruction; gfx11's v1 takes whole 16-value rows, the same in both halves
+// of a wave, and returns the even rows in lanes 0..15, the odd ones in lanes 16..31):
 // BM = 64 weight rows, BN_TILE in {16, 32, 64} tokens, BK = 64, 4 warps (128 threads).
 // Passes A = sb (tokens), B = sa (weights) so output stores y[tok * ld_y + row] are 100% coalesced across lane&15.
 template <int BN_TILE>
 __global__ void __launch_bounds__(128, 2)
 q8_wmma_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(BASALT_HIP_GFX11)
     static_assert(BN_TILE == 16 || BN_TILE == 32 || BN_TILE == 64);
     constexpr int BM = 64;
     constexpr int BK = 64;
@@ -193,6 +197,19 @@ q8_wmma_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
         __syncthreads();
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
+#if defined(BASALT_HIP_GFX11)
+            v16bf16 a_f[WT];
+#pragma unroll
+            for (int ti = 0; ti < WT; ++ti) __builtin_memcpy(&a_f[ti], &sb[wn * (WT * 16) + ti * 16 + l_row][ks], 32);
+#pragma unroll
+            for (int ri = 0; ri < WR; ++ri) {
+                v16bf16 b_f;
+                __builtin_memcpy(&b_f, &sa[wm * (WR * 16) + ri * 16 + l_row][ks], 32);
+#pragma unroll
+                for (int ti = 0; ti < WT; ++ti)
+                    acc[ti][ri] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_f[ti], b_f, acc[ti][ri]);
+            }
+#else
             v8bf16 a_f[WT];
 #pragma unroll
             for (int ti = 0; ti < WT; ++ti)
@@ -204,6 +221,7 @@ q8_wmma_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
                 for (int ti = 0; ti < WT; ++ti)
                     acc[ti][ri] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_f[ti], b_f, acc[ti][ri]);
             }
+#endif
         }
         __syncthreads();
     }
@@ -213,7 +231,11 @@ q8_wmma_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
     for (int ti = 0; ti < WT; ++ti) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
+#if defined(BASALT_HIP_GFX11)
+            const int tok = tok0 + wn * (WT * 16) + ti * 16 + 2 * i + (lane >> 4);
+#else
             const int tok = tok0 + wn * (WT * 16) + ti * 16 + d_r0 + i;
+#endif
             if (tok >= t_cnt) continue;
             float* const yrow = sg.y + (int64_t)tok * sg.ld_y;
 #pragma unroll
@@ -225,6 +247,8 @@ q8_wmma_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
     }
 #endif
 }
+#include "krater_q8.cuh"
+#include "krater_dq.cuh"
 struct Args {
     const Seg* segs;
     int n;
@@ -256,11 +280,68 @@ void launch_wmma(const Args& a) {
     q8_wmma_gfx12_kernel<BN_TILE><<<grid, 128, 0, a.s>>>(a.x, pack_segs(a), a.k, a.t);
 }
 }  // namespace
+int dq_bits() {   // BASALT_KRATER_DQ: 0 off, 8, 4 (the drafter's MLP in 4 bits)
+    static const int bits = [] {
+        const char* e = std::getenv("BASALT_KRATER_DQ");
+        return e == nullptr ? 8 : std::atoi(e);
+    }();
+    return bits;
+}
+bool dq_on() {
+    static const bool on = [] {
+        int dev = 0;
+        hipDeviceProp_t prop{};
+        return dq_bits() != 0 && hipGetDevice(&dev) == hipSuccess &&
+               hipGetDeviceProperties(&prop, dev) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0;
+    }();
+    return on;
+}
+bool dq_takes(int64_t K, int64_t rows) { return dq_on() && (K == 2048 || K == 6144 || K == 10240) && rows % kDqRows == 0; }
+void dq_row_scales(void* planes, int64_t rows, int64_t K, void* stream) {
+    dq_row_scale_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>((int8_t*) planes, (uint16_t*) ((uint8_t*) planes + rows * K), (int) K);
+}
+void dq_quant(const uint16_t* x, int64_t K, int T, void* q, void* stream) {
+    const int n = (int) (K * T);
+    dq_quant_kernel<<<(unsigned) (n / 256), 256, 0, (cudaStream_t) stream>>>(x, (int8_t*) q, n);
+}
+void dq4_pack(const void* planes, int64_t rows, int64_t K, void* out, void* stream) {
+    const auto* c = (const int8_t*) planes;
+    dq4_pack_kernel<<<(unsigned) ((rows * K / 32 + 7) / 8), 256, 0, (cudaStream_t) stream>>>(c, (const uint16_t*) (c + rows * K), (uint8_t*) out, (int) rows, (int) K);
+}
+void dq4_run(const Seg* segs, int n, int64_t K, const void* q, int T, void* stream) {
+    Segs p{};
+    p.n = n;
+    for (int i = 0; i < n; ++i) p.s[i] = segs[i];
+    const auto* x = (const int8_t*) q;
+    const auto s = (cudaStream_t) stream;
+    if (T <= 1) launch_dq4<1>(x, p, (int) K, T, s);
+    else if (T <= 2) launch_dq4<2>(x, p, (int) K, T, s);
+    else if (T <= 4) launch_dq4<4>(x, p, (int) K, T, s);
+    else launch_dq4<8>(x, p, (int) K, T, s);
+}
+void dq_run(const Seg* segs, int n, int64_t K, const void* q, int T, void* stream) {
+    Segs p{};
+    p.n = n;
+    for (int i = 0; i < n; ++i) p.s[i] = segs[i];
+    const auto* x = (const int8_t*) q;
+    const auto s = (cudaStream_t) stream;
+    if (T <= 1) launch_dq<1>(x, p, (int) K, T, s);
+    else if (T <= 2) launch_dq<2>(x, p, (int) K, T, s);
+    else if (T <= 4) launch_dq<4>(x, p, (int) K, T, s);
+    else launch_dq<8>(x, p, (int) K, T, s);
+}
 bool takes(Table, int64_t K, int T) {
     return K % 256 == 0 && K <= (1 << 20) && T >= 1;
 }
 void run(Table, const Seg* segs, int n, int64_t K, const uint16_t* x, int T, void* stream) {
     const Args a{segs, n, (int)K, T, x, (cudaStream_t)stream};
+    if (T <= 8 && krater_takes(pack_segs(a), K)) {
+        const Segs sg = pack_segs(a);
+        if (T <= 1) return launch_kr<1>(x, sg, a.k, T, a.s);
+        if (T <= 2) return launch_kr<2>(x, sg, a.k, T, a.s);
+        if (T <= 4) return launch_kr<4>(x, sg, a.k, T, a.s);
+        return launch_kr<8>(x, sg, a.k, T, a.s);
+    }
     if (T <= 1) return launch_gemv<1>(a);
     if (T <= 2) return launch_gemv<2>(a);
     if (T <= 4) return launch_gemv<4>(a);

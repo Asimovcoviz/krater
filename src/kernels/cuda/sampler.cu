@@ -29,6 +29,7 @@
 // A list longer than 64 (top_k 0 = the whole vocabulary, or top_k > 64) takes the WIDE PATH: each row's penalised
 // logits sorted in the selection order (`sampler_wide_keys_kernel`, a radix sort), then `sampler_wide_tail_kernel`,
 // the same arithmetic over the sorted list.
+#include "basalt/kernels/mx_sample.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/core/diag.hpp"
 #include "philox.cuh"
@@ -582,7 +583,7 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
     if (p.top_p < 1.0f) {
         float mx = sel_logit[0];
         for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, sel_logit[i]);
-        for (int i = lane; i < n_keep; ++i) ex[i] = exp((double) sel_logit[i] - (double) mx);
+        for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
         __syncwarp();
         double sum = 0.0;
         if (lane == 0)
@@ -1945,7 +1946,77 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
     }
 }
 
+// Krater, sample_listed: a row's candidates into the state the wide path's sort and min_p search leave: the kept ones sorted
+// (keys and ids; the order of the full sort, the lower id first on a tie), their count.
+static_assert(kSampleRows == kWideRows);
+constexpr int kListedKeep = 1024, kListedThreads = 512;
+__global__ void __launch_bounds__(kListedThreads)
+sampler_listed_kernel(const int* __restrict__ list, const float* __restrict__ z, const int* __restrict__ count, int cap, int n_vocab,
+                      float margin, bool greedy, int k, unsigned* __restrict__ keys, int* __restrict__ ids, WideRow* __restrict__ st,
+                      int* __restrict__ out, int* __restrict__ fell) {
+    __shared__ float top[kListedThreads / 32];
+    __shared__ unsigned key[kListedKeep];
+    __shared__ int id[kListedKeep];
+    __shared__ int n_kept;
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int total = count[t], n = total < cap ? total : cap;
+    const int* lr = list + (size_t) t * cap;
+    const float* zr = z + (size_t) t * cap;
+    float m = __int_as_float(0xff800000);
+    for (int i = tid; i < n; i += kListedThreads) m = fmaxf(m, zr[i]);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(kFullMask, m, o));
+    if (lane == 0) top[warp] = m;
+    if (tid == 0) n_kept = 0;
+    __syncthreads();
+    for (int i = 0; i < kListedThreads / 32; ++i) m = fmaxf(m, top[i]);
+    const float thr = m + margin;   // the wide search's own threshold
+    for (int i = tid; i < n; i += kListedThreads)
+        if (zr[i] >= thr) {
+            const int p = atomicAdd(&n_kept, 1);
+            if (p < kListedKeep) key[p] = wide_key(zr[i]), id[p] = lr[i];
+        }
+    __syncthreads();
+    const bool bad = total > cap || n_kept > kListedKeep || n_kept < 1;
+    const int kept = bad ? 0 : n_kept;
+    unsigned* kr = keys + (size_t) t * n_vocab;
+    int* ir = ids + (size_t) t * n_vocab;
+    for (int i = tid; i < kept; i += kListedThreads) {
+        int rank = 0;
+        for (int j = 0; j < kept; ++j) rank += key[j] < key[i] || (key[j] == key[i] && id[j] < id[i]);
+        kr[rank] = key[i], ir[rank] = id[i];
+        if (greedy && rank == 0) out[t] = id[i];
+    }
+    if (tid < kWideMaxQ) st[t].qpos_arr[tid] = -1;
+    if (tid == 0) {
+        if (bad) kr[0] = wide_key(__int_as_float(0xff800000)), ir[0] = 0;
+        st[t].total1 = st[t].total2 = 0.0;
+        st[t].cut = k, st[t].below = kept, st[t].n_keep = kept;
+        st[t].pick = st[t].qpos = st[t].dpos = INT_MAX;
+        fell[t] = bad;
+    }
+}
+
 }  // namespace
+
+bool sample_listed(const int* list, const float* z, const int* count, int cap, int R, int n_vocab, const SamplerParams& p, int* out,
+                   int* fell, void* stream) {
+    WideBuffers w{};
+    if (R < 1 || R > kWideRows || !wide_buffers(stream, n_vocab, w)) return false;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const bool greedy = p.greedy || p.temperature <= 0.0f;
+    const int k = n_vocab;
+    sampler_listed_kernel<<<(unsigned) R, kListedThreads, 0, cs>>>(list, z, count, cap, n_vocab, greedy ? 0.0f : logf(p.min_p), greedy, k,
+                                                                  w.keys, w.ids, w.rows, out, fell);
+    if (!greedy) {
+        const dim3 grid(kWideChunks / 32, (unsigned) R), tgrid(kWideChunks / kWideTermChunks, (unsigned) R);
+        sampler_wide_terms_kernel<<<tgrid, kWideTermThreads, 0, cs>>>(w.keys, n_vocab, k, p, 2, w.terms, w.part, w.rows);
+        sampler_wide_scan_kernel<<<(unsigned) R, kWideChunks, 0, cs>>>(w.part, w.pre, 2, w.rows);
+        sampler_wide_search_kernel<<<grid, 32, 0, cs>>>(w.keys, w.ids, n_vocab, k, p, 2, w.terms, w.pre, nullptr, 0, w.rows);
+        sampler_wide_out_kernel<<<1, 32, 0, cs>>>(w.keys, w.ids, n_vocab, R, w.terms, w.pre, w.rows, p, 0, out, 0, nullptr);
+    }
+    return cudaEventRecordWithFlags(w.done, cs, stream_capturing(stream) ? cudaEventRecordExternal : 0) == cudaSuccess;
+}
 
 size_t sampler_wide_bytes(int n_vocab) {
     size_t temp = 0;

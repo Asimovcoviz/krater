@@ -1,3 +1,4 @@
+#include "basalt/core/krater_pp.hpp"
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -49,7 +50,9 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     }
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
+    core::pp::mark("ple_wait", m.cs);
     if (!ple_layer(l)) return false;
+    core::pp::mark("ple", m.cs);
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -81,6 +84,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, nullptr,
                         (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
         }
+        core::pp::mark("hc_norm", m.cs);
         normed = false;
         if (f8) {
             basalt::kernels::Fp8A8Gemm fg;
@@ -103,6 +107,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const Gemm::I8Out o{wd->i8, wd->i8_scales, LR, m.lo, 0};
             m.gemm.i8_multi(nullptr, 2, T, D, &o, 1);
         }
+        core::pp::mark("hc_down", m.cs);
         // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
         // l - 1 are this layer's block input, so at their layer the fp32 rows too
         int tap = -1;
@@ -130,10 +135,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                               (size_t) nt, cudaMemcpyDeviceToDevice, m.cs);
         }
 
+        core::pp::mark("hc_read", m.cs);
         if (half == 0 && !core::is_qsa_layer(g, l)) {
             if (!gdn(v)) return false;
+            core::pp::mark("gdn", m.cs);
         } else if (half == 0) {
             if (!qsa(v)) return false;
+            core::pp::mark("qsa", m.cs);
         } else {
             if (!moe(l, v)) return false;
         }

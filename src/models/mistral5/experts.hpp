@@ -35,6 +35,8 @@ public:
 
     /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
     bool off_card() const;
+    /// The experts' down matrices lie by columns (core::ExpertTier::down_by_cols).
+    bool down_by_cols() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
 
@@ -66,8 +68,9 @@ public:
     /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
     /// layer's queued copies go out behind its group's event.
     void issue_copies();
-    /// At the window's end (before its sync): the choices' log to the host, for the next window's issue_copies.
-    void end_window(int rows, cudaStream_t stream);
+    /// Behind the window's kernels: the choices' log to the host, for the next window's issue_copies. `send` starts the window; without it
+    /// the caller does, with a mark behind what it adds.
+    void end_window(int rows, cudaStream_t stream, bool send);
     /// A session settled at a position: of the last window's rows, the `kept` from `row0` are tokens it kept. Only kept rows are learned (the tier's recency is a function of the accepted tokens, not of the window shapes);
     /// the rows of a window nobody settles are never learned.
     void settle_rows(int row0, int kept);
@@ -76,6 +79,7 @@ public:
     bool prompt_begin(cudaStream_t stream, std::string& err);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.
     bool failed(std::string& err) const;
+    void bell_window(cudaStream_t stream);   // BASALT_KRATER_BELL: a window has ended
 
 private:
     struct Impl;

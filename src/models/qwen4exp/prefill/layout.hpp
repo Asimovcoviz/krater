@@ -37,8 +37,16 @@ struct Alloc {
     }
 };
 
-constexpr int64_t GEMM_SCRATCH = 32ll << 20;        // FP16 elements for the largest dequantized dense weight
-constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
+// Krater: a short read's loan is copied back over the link after every read, so its layout leaves out what an NVFP4 pack
+// never touches (the FP16 path's dequantized experts) and scales the GEMM scratch with the chunk (BASALT_KRATER_LEAN=0: as before).
+bool krater_lean();
+inline int64_t gemm_scratch(size_t T) { return krater_lean() && T <= 1024 ? 4ll << 20 : 32ll << 20; }   // FP16 elements for the largest dequantized dense weight
+inline size_t gemm_ws(size_t T) { return krater_lean() && T <= 1024 ? 8u << 20 : 32u << 20; }           // cuBLAS workspace
+int dq_slot_count();
+// Krater: up to this many tokens a layer's NVFP4 experts run together in the decode path's grouped kernels, a warp a row,
+// instead of 64-row tiles an expert's few rows leave nearly empty (0: never).
+int64_t krater_group_max();
+size_t krater_group_scratch(size_t T);
 
 // Which layers' experts go through MMQ (both weight types covered; the Q2_0 pack always - its blob
 // is converted to GGUF Q2_0 blocks on the gather), whether any layer keeps the FP16 path (IQ1_M), and the largest
@@ -62,7 +70,8 @@ struct MmqPlan {
 };
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
-constexpr int64_t FP4_MIN_TOKENS = 1024;
+// Lowered from 1024 to 64 on gfx1100 (RX 7900 XTX) to bypass MMQ NaN bug for 255..1023-token chunks.
+constexpr int64_t FP4_MIN_TOKENS = 64;
 // The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
 // chunk.
 constexpr int64_t kPeerSlowRows = 2559;

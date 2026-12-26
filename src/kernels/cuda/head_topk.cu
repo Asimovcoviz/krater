@@ -6,6 +6,7 @@
 // place of FP8 rows with BF16 scales: a code widens to BF16 exactly.
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/i8p.cuh"
+#include "basalt/kernels/i8p_screen.cuh"
 #include "basalt/kernels/q80p.cuh"
 #include "basalt/kernels/pdl.hpp"
 
@@ -26,6 +27,8 @@ namespace cub = hipcub;
 
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace basalt::kernels::head_topk {
 namespace {
@@ -194,8 +197,7 @@ __global__ __launch_bounds__((Schedule<TileColumns, kBlockK>::kThreads), 2) void
                     cp_async_ca(destination, hidden + k_begin + k8 * 8, 0);
             }
         };
-        // a K tile's plane bytes (i8p.cuh): a 128-value tile is its own 128 bytes; a 64-value half takes its nibble bytes,
-        // then its bits 6..7, then its bits 0..1, the same arrangement at half the width
+        // a K tile's plane bytes (i8p.cuh): the upper-nibble plane of its blocks of 32 values, then the lower-nibble one
         const auto stage_codes = [&](int k_tile) {
             const int k_begin = k_tile * kBlockK;
             constexpr int kChunks = kBlockRows * (kBlockK / 16);
@@ -203,11 +205,9 @@ __global__ __launch_bounds__((Schedule<TileColumns, kBlockK>::kThreads), 2) void
                 const int local_row = item / (kBlockK / 16);
                 const int chunk = item - local_row * (kBlockK / 16);
                 const int row = max(head_row(row_ids, min(row_begin + local_row, valid_rows - 1)), 0);
-                int offset = k_begin + chunk * 16;
-                if constexpr (kBlockK == 64) {
-                    const int tile = k_begin & ~127, half = (k_begin >> 6) & 1;
-                    offset = tile + (chunk < 2 ? 32 * half + 16 * chunk : chunk == 2 ? 64 + 16 * half : 96 + 16 * half);
-                }
+                constexpr int kBlk = kBlockK / 32;
+                const int b = k_begin / 32 + chunk % kBlk;
+                const int offset = chunk < kBlk ? i8p::hi4_at(b, row) : i8p::lo4_at(b, row);
                 cp_async_cg(&mainloop.codes[local_row][chunk * 16], weight_codes + (int64_t) row * kHidden + offset);
             }
         };
@@ -217,15 +217,12 @@ __global__ __launch_bounds__((Schedule<TileColumns, kBlockK>::kThreads), 2) void
                 const int row = item / kChunksPerRow;
                 const int chunk = item - row * kChunksPerRow;
                 const int col = chunk * 8;
-                // values col..col+7: quarter p of block j of the staged span (nibbles, then bits 6..7 and 0..1 a quarter
-                // and three quarters in)
-                const int j = col >> 5, p = (col >> 3) & 3;
-                const uint32_t nib = *reinterpret_cast<const uint32_t*>(&mainloop.codes[row][16 * j + 4 * p]);
-                const uint32_t top = *reinterpret_cast<const uint32_t*>(&mainloop.codes[row][kBlockK / 2 + 8 * j + 4 * (p >> 1)]);
-                const uint32_t low = *reinterpret_cast<const uint32_t*>(&mainloop.codes[row][3 * kBlockK / 4 + 8 * j + 4 * (p >> 1)]);
-                int v0, v1;
-                q80p::codes(nib, top, low, p, v0, v1);
-                const uint2 packed = make_uint2((uint32_t) v0, (uint32_t) v1);
+                const int j = col >> 5, p = (col >> 3) & 3;   // values col..col+7: word p of block j
+                const uint32_t hi = *reinterpret_cast<const uint32_t*>(&mainloop.codes[row][16 * j + 4 * p]);
+                const uint32_t lo = *reinterpret_cast<const uint32_t*>(&mainloop.codes[row][kBlockK / 2 + 16 * j + 4 * p]);
+                const uint32_t v0 = (((hi & 0x0f0f0f0fu) << 4) | (lo & 0x0f0f0f0fu)) ^ 0x80808080u;
+                const uint32_t v1 = ((hi & 0xf0f0f0f0u) | ((lo >> 4) & 0x0f0f0f0fu)) ^ 0x80808080u;
+                const uint2 packed = make_uint2(v0, v1);
                 uint4 decoded;
                 decoded.x = i8x2_to_bf16x2(packed.x & 0xffffu);
                 decoded.y = i8x2_to_bf16x2(packed.x >> 16);
@@ -432,7 +429,7 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
             for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
                 const int swizzled_chunk = chunk ^ (local_row & 7);
                 const int b = (group_k0 >> 5) + ((chunk >> 3) << 2) + (chunk & 3);
-                const int src_off = ((chunk & 4) == 0) ? i8p::hi4_at(b) : i8p::lo4_at(b);
+                const int src_off = ((chunk & 4) == 0) ? i8p::hi4_at(b, row) : i8p::lo4_at(b, row);
                 cp_async_cg(&code_shared[local_row][swizzled_chunk * 16],
                             weight_codes + (int64_t) row * kHidden + src_off);
             }
@@ -620,6 +617,222 @@ void launch_sliced(const uint16_t* x, Map map, int columns, const uint8_t* codes
                partial, producers, columns);
 }
 
+// ---- Krater (gfx11, up to 8 columns): the producers above read every code of every row (217 MB a draft); here the upper
+// nibbles alone bound the rows' scores (i8p_screen.cuh, on the columns rounded to int8), and only the rows the bound keeps
+// are scored, from the BF16 activations.  The bound is statistical: 6 spreads, the rounding of the columns included; a row
+// it loses is a draft candidate less, never a wrong token.
+constexpr int kDraftCols = 8, kDraftSlice = 256, kDraftList = 4096;
+constexpr float kDraftSpread = 3.0f * 4.61f;
+constexpr float kDraftRound = 620.0f * 620.0f / (4.61f * 4.61f);   // |row| / sqrt(12) of the largest row, in low-nibble spreads
+struct DraftScratch {
+    i8p_screen::VScratch vs;
+    int keep;
+    unsigned count[kDraftCols];
+    float scale[kDraftCols];
+    int8_t codes[kDraftCols][kHidden];
+    uint64_t keys[kDraftCols][kDraftList];
+};
+
+// a block a column: its largest value to 127, and the screen's state cleared
+__global__ void __launch_bounds__(256) draft_round_kernel(const uint16_t* __restrict__ x, Map map, DraftScratch* __restrict__ d) {
+    __shared__ float top[8];
+    const int col = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const uint4 raw = *reinterpret_cast<const uint4*>(x + (size_t) map.row(col) * kHidden + 8 * tid);
+    const uint32_t r[4] = {raw.x, raw.y, raw.z, raw.w};
+    float v[8], m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = __uint_as_float(i & 1 ? r[i / 2] & 0xffff0000u : r[i / 2] << 16);
+        const float a = fabsf(v[i]);
+        m = a > m || a != a ? a : m;   // a NaN stays
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float a = __shfl_xor_sync(0xffffffffu, m, o);
+        m = a > m || a != a ? a : m;
+    }
+    if (lane == 0) top[warp] = m;
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m = top[i] > m || top[i] != top[i] ? top[i] : m;
+    const float inv = m > 0.0f && m < 1e30f ? 127.0f / m : 0.0f;
+    uint32_t q[2] = {0u, 0u};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) q[i / 4] |= ((uint32_t) (int) rintf(v[i] * inv) & 0xffu) << (8 * (i & 3));
+    *reinterpret_cast<uint2*>(&d->codes[col][8 * tid]) = make_uint2(q[0], q[1]);
+#pragma unroll
+    for (int i = 0; i < i8p_screen::VHIST / 256; ++i) d->vs.hist[col][tid + 256 * i] = 0u;
+    if (tid == 0) {
+        d->scale[col] = m < 1e30f ? m / 127.0f : __int_as_float(0x7f800000);   // not finite: every row scored
+        d->count[col] = 0u;
+        if (col == 0) { d->vs.done = 0u; d->keep = kTop; }
+    }
+}
+
+// the rows the screen kept, a slice of the list a block: their scores from the BF16 columns, those that reach the column's
+// threshold appended to its keys
+__global__ void __launch_bounds__(256) draft_score_kernel(const uint16_t* __restrict__ x, Map map, int columns,
+                                                          const uint8_t* __restrict__ w, const float* __restrict__ sw,
+                                                          const int32_t* __restrict__ ids, int rows, float* __restrict__ y,
+                                                          DraftScratch* __restrict__ d) {
+    __shared__ __align__(16) uint32_t sx[kDraftCols][32][32];   // [column][word of a lane's 64 values][lane]
+    __shared__ uint32_t list[kDraftSlice];
+    __shared__ int cnt;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int r0 = blockIdx.x * kDraftSlice, i = r0 + tid;
+    float thr[kDraftCols];
+    if (tid == 0) cnt = 0;
+    __syncthreads();
+    uint32_t m = 0u;
+#pragma unroll
+    for (int j = 0; j < kDraftCols; ++j) {
+        thr[j] = j < columns ? d->vs.thr[j] : 0.0f;
+        if (j < columns && i < rows && !(y[(size_t) j * rows + i] < thr[j])) m |= 1u << j;
+    }
+    if (m != 0u && head_row(ids, i) >= 0) list[atomicAdd(&cnt, 1)] = (uint32_t) i | m << 24;
+    __syncthreads();
+    const int n = cnt;
+    if (n == 0) return;
+    for (int j = 0; j < columns; ++j) {   // a thread 4 words: values 8 t .. 8 t + 7 of the row
+        const uint4 v = *reinterpret_cast<const uint4*>(x + (size_t) map.row(j) * kHidden + 8 * tid);
+        const int blk = tid >> 2, at = ((blk >> 5) << 4) + ((tid & 3) << 2);
+        sx[j][at][blk & 31] = v.x;
+        sx[j][at + 1][blk & 31] = v.y;
+        sx[j][at + 2][blk & 31] = v.z;
+        sx[j][at + 3][blk & 31] = v.w;
+    }
+    __syncthreads();
+    for (int e = warp; e < n; e += 8) {
+        const int pos = (int) (list[e] & 0xffffffu), row = head_row(ids, pos);
+        const uint32_t cols = list[e] >> 24;
+        i8p::Block b[2];
+        i8p_screen::load_row<true, false>(w, row, lane, b);
+        float q[64];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            uint32_t u[8];
+            i8p::codes(b[k], u);
+#pragma unroll
+            for (int v = 0; v < 32; ++v) q[32 * k + v] = (float) (int8_t) (u[v / 4] >> (8 * (v & 3)));
+        }
+        const float s = sw[row];
+        for (int j = 0; j < columns; ++j) {
+            if (((cols >> j) & 1u) == 0u) continue;
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 32; ++k) {
+                const uint32_t p = sx[j][k][lane];
+                acc = fmaf(q[2 * k], __uint_as_float(p << 16), acc);
+                acc = fmaf(q[2 * k + 1], __uint_as_float(p & 0xffff0000u), acc);
+            }
+            acc = __reduce_add_sync(0xffffffffu, acc) * s;
+            if (lane == 0) {
+                y[(size_t) j * rows + pos] = acc;
+                if (!(acc < thr[j])) {
+                    const unsigned at = atomicAdd(&d->count[j], 1u);
+                    if (at < (unsigned) kDraftList) d->keys[j][at] = order_key(acc, row);
+                }
+            }
+        }
+    }
+}
+
+// a block a column: the 16 best of its keys (of every exact score, should the keys have overflowed), in the final merge's
+// layout.  A warp keeps its share's best 16, then the warps' lists meet in warp 0.
+__global__ void __launch_bounds__(256) draft_best_kernel(const int32_t* __restrict__ ids, int rows, const float* __restrict__ y,
+                                                         const DraftScratch* __restrict__ d, Map map, float* __restrict__ out,
+                                                         int stride) {
+    __shared__ typename PairSort::TempStorage sort[8];
+    __shared__ uint64_t lists[8][kTop];
+    const int col = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, half = lane & 15;
+    const unsigned count = d->count[col];
+    const bool all = count > (unsigned) kDraftList;
+    const int n = all ? rows : (int) count;
+    const float thr = d->vs.thr[col];
+    uint64_t key[1] = {0};   // lanes 0..15: the best so far
+    const auto take = [&](uint64_t next) {   // lanes 16..31 bring 16 more
+        if (lane >= kTop) key[0] = next;
+        PairSort(sort[warp]).Sort(key, Greater{});
+        __syncwarp();
+    };
+    for (int at = warp * 16; at < n; at += 128) {
+        const int i = at + half;
+        uint64_t next = 0;
+        if (lane >= kTop && i < n) {
+            if (!all) next = d->keys[col][i];
+            else if (const int row = head_row(ids, i); row >= 0) {
+                const float v = y[(size_t) col * rows + i];
+                if (!(v < thr)) next = order_key(v, row);
+            }
+        }
+        if (all && __ballot_sync(0xffffffffu, next != 0) == 0) continue;
+        take(next);
+    }
+    if (lane < kTop) lists[warp][lane] = key[0];
+    __syncthreads();
+    if (warp != 0) return;
+#pragma unroll 1
+    for (int o = 1; o < 8; ++o) take(lists[o][half]);
+    if (lane >= kTop) return;
+    float* row = out + (size_t) map.row(col) * stride;
+    if (lane == 0) row[0] = row[1] = 0.0f;
+    row[2 + 2 * lane] = __int_as_float(id_of(key[0]));
+    row[3 + 2 * lane] = score_of(key[0]);
+}
+
+bool draft_screen(int64_t rows, int columns) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_KRATER_DRAFT");
+        int dev = 0;
+        hipDeviceProp_t prop{};
+        return (e == nullptr || std::atoi(e) != 0) && hipGetDevice(&dev) == hipSuccess &&
+               hipGetDeviceProperties(&prop, dev) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0;
+    }();
+    return on && columns <= kDraftCols && rows >= 16384 && rows < (1 << 24);
+#else
+    return false;
+#endif
+}
+size_t draft_scratch(int64_t rows) { return ((sizeof(DraftScratch) + 255) & ~(size_t) 255) + (size_t) rows * kDraftCols * sizeof(float); }
+
+template <int NC>
+void launch_draft_screen(const uint8_t* w, const float* sw, DraftScratch* d, float* y, const int32_t* ids, int rows, cudaStream_t s) {
+    static const int grid = [] {
+        int sms = 0, a = 0, dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, i8p_screen::i8p_screen_kernel<NC>, i8p_screen::NT, 0);
+        return (sms > 0 ? sms : 1) * (a > 0 ? a : 1);
+    }();
+    static const float spread = [] {   // BASALT_KRATER_DSPREAD: other spreads than 3, to measure
+        const char* e = std::getenv("BASALT_KRATER_DSPREAD");
+        return e != nullptr && std::atof(e) > 0.0 ? (float) std::atof(e) * 4.61f : kDraftSpread;
+    }();
+    launch_pdl(i8p_screen::i8p_screen_kernel<NC>, dim3((unsigned) grid), dim3(i8p_screen::NT), 0, s, w, sw,
+               (const int8_t*) d->codes, (const float*) d->scale, y, rows, (const int*) &d->keep, &d->vs, ids, spread, kDraftRound);
+}
+void run_draft(const uint16_t* x, Map map, int columns, const uint8_t* w, const float* sw, const int32_t* ids, int rows,
+               float* out, int stride, void* scratch, cudaStream_t s) {
+    DraftScratch* d = static_cast<DraftScratch*>(scratch);
+    float* y = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + ((sizeof(DraftScratch) + 255) & ~(size_t) 255));
+    launch_pdl(draft_round_kernel, dim3((unsigned) columns), dim3(256), 0, s, x, map, d);
+    switch (columns) {
+        case 1: launch_draft_screen<1>(w, sw, d, y, ids, rows, s); break;
+        case 2: launch_draft_screen<2>(w, sw, d, y, ids, rows, s); break;
+        case 3: launch_draft_screen<3>(w, sw, d, y, ids, rows, s); break;
+        case 4: launch_draft_screen<4>(w, sw, d, y, ids, rows, s); break;
+        case 5: launch_draft_screen<5>(w, sw, d, y, ids, rows, s); break;
+        case 6: launch_draft_screen<6>(w, sw, d, y, ids, rows, s); break;
+        case 7: launch_draft_screen<7>(w, sw, d, y, ids, rows, s); break;
+        default: launch_draft_screen<8>(w, sw, d, y, ids, rows, s); break;
+    }
+    launch_pdl(draft_score_kernel, dim3((unsigned) ((rows + kDraftSlice - 1) / kDraftSlice)), dim3(256), 0, s, x, map, columns, w, sw,
+               ids, rows, y, d);
+    launch_pdl(draft_best_kernel, dim3((unsigned) columns), dim3(256), 0, s, ids, rows, (const float*) y, (const DraftScratch*) d, map,
+               out, stride);
+}
+
 struct Groups {
     int producer, merge, secondary;
 };
@@ -655,7 +868,9 @@ void launch_mma(const uint16_t* x, Map map, int columns, const uint8_t* codes, c
 size_t scratch_bytes(int64_t rows, int max_columns) {
     const Groups g = groups_for(rows, kSlicedMaxColumns + 1);   // the most producers (the 64-row tiles)
     const int c = max_columns < kMaxChunk ? max_columns : kMaxChunk;
-    return ((size_t) g.producer + g.merge + g.secondary) * c * kTop * sizeof(uint64_t);
+    const size_t merge = ((size_t) g.producer + g.merge + g.secondary) * c * kTop * sizeof(uint64_t);
+    const size_t draft = draft_screen(rows, 1) ? draft_scratch(rows) : 0;
+    return merge > draft ? merge : draft;
 }
 
 void run(const uint16_t* x, int columns, int block, int per, const uint8_t* planes, const float* row_scales,
@@ -668,6 +883,10 @@ void run(const uint16_t* x, int columns, int block, int per, const uint8_t* plan
         uint64_t* merged = partial + (size_t) g.producer * n * kTop;
         uint64_t* secondary = merged + (size_t) g.merge * n * kTop;
         const Map map{first, block, per};
+        if (draft_screen(rows, n)) {
+            run_draft(x, map, n, planes, row_scales, row_ids, (int) rows, out, stride, scratch, s);
+            continue;
+        }
         if (sliced(rows, n)) {
             if (n <= 8) launch_sliced<8>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, g.producer, s);
             else if (n <= 16) launch_sliced<16>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, g.producer, s);

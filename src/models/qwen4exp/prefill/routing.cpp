@@ -1,3 +1,4 @@
+#include "basalt/core/krater_pp.hpp"
 #include "experts.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -52,6 +53,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;
+    core::pp::mark("router", m.cs);
     if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)
         const core::LayerView vn(*m.wt, l + 1);
         const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
@@ -62,7 +64,9 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
             guess_for = l + 1;
         }
     }
+    core::pp::mark("guess", m.cs);
     if (!shared_expert(v, wgi, wsg, wsu, wsd, gate_with_router)) return false;
+    core::pp::mark("shared", m.cs);
     Experts experts(*this, l);
     return experts.execute();
 }
@@ -80,7 +84,9 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     // work), not the host: the watchdog's report says so (only its text changes)
     core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                       l, p0);
+    core::pp::mark("grp_pre");
     cudaStreamSynchronize(m.cs);
+    core::pp::mark("grp_sync");
     core::progress_at("reading the prompt (batched): layer", l, p0);
     if (guess_for == l + 1) {   // the guessed rows per expert of the next layer
         m.guess_rows.assign((size_t) m.g->n_expert, 0);
@@ -143,6 +149,7 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     for (int32_t e = 0; e < m.g->n_expert; ++e)
         if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]))
             (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
+    core::pp::mark("grp_host", m.cs);
     // CPU share: the pool runs the CPU's experts while this thread stages and runs the GPU's; their
     return true;
 }

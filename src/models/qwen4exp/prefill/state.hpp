@@ -90,6 +90,8 @@ struct Prefill::Impl {
     void* act_i8 = nullptr;                  // the int8 image of a product's activations
     float* H = nullptr;
     int32_t *ids_identity = nullptr, *bounds_dev = nullptr;
+    uint8_t* kr_scr = nullptr;               // Krater: krater_group_scratch (null: the tiles)
+    int32_t *kr_host = nullptr, *kr_dev = nullptr;   // mapped, per layer [2 n_expert | n_expert]
     uint8_t *grp_gu = nullptr, *grp_d = nullptr;
     std::vector<int32_t> bounds_host;
     std::unique_ptr<mmq::Context> mmq_ctx;

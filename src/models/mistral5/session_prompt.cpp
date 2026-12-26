@@ -1,4 +1,8 @@
 // src/models/mistral5/session_prompt.cpp - a Mistral 5 session's prompt: its chunks, a picture's encoding and its rows.
+#include "basalt/core/card_alive.hpp"
+#include "basalt/core/code_unit.hpp"
+#include "basalt/core/krater_time.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
@@ -7,7 +11,9 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
+#include <cstdlib>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace basalt::models::mistral5 {
@@ -22,7 +28,13 @@ constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
 bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err) {
     const int E = g_.n_embd;
     const bool tail = rows <= chunk_from();
+    static const bool say = std::getenv("BASALT_KRATER_TIME") != nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto took = [&](const char* what) {
+        if (say) basalt::log::info("basalt mistral5", "TOOK %s %.1f ms", what, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    };
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
+    took(tail ? "begin (rest as a window)" : "begin");
     if (windows || tail) {
         rows = std::min(kRows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
@@ -51,9 +63,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
             }
         }
-        prompt_->start(stream_);
+        prompt_->start(stream_, rows);
+        basalt::core::KraterTime::get().mark(nullptr, stream_);
         if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
         bool stopped = false;
+        static const bool sums = std::getenv("BASALT_KRATER_SUMS") != nullptr;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
             // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
             // (it is idle for the time the next launches take). A stopped pass leaves the session stale, as a stop between
@@ -69,6 +83,15 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
+                if (sums) {   // measuring: the rows' streams after this block, to compare two runs
+                    std::vector<uint32_t> v((size_t) n_of(s) * kStreams * E);
+                    cudaStreamSynchronize(stream_);
+                    cudaMemcpy(v.data(), w.streams, v.size() * 4, cudaMemcpyDeviceToHost);
+                    uint64_t h = 1469598103934665603ull;
+                    size_t bad = 0;
+                    for (const uint32_t u : v) h = (h ^ u) * 1099511628211ull, bad += (u & 0x7f800000u) == 0x7f800000u;
+                    basalt::log::info("basalt mistral5", "SUM block %d piece %d %016llx not finite %zu", bi, s, (unsigned long long) h, bad);
+                }
             }
         }
         prompt_->hold(false);
@@ -88,6 +111,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
             }
             if (!m_.mtp()) continue;
+            if (g_.mtp_fuse) fuse_rows(w, w.hn, n, w.hn);
             std::vector<int32_t> next((size_t) n);
             for (int i = 0; i < n; ++i) next[(size_t) i] = tk ? tk[i] : g_.img_token;
             if (p0 > 0 && mtp_next_ == p0 - 1) {   // the row before: its state is h_last_
@@ -99,6 +123,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             mtp_next_ = p0 + n - 1;
         }
         prompt_->use(0);
+        basalt::core::KraterTime::get().mark("end", stream_);
+        basalt::core::KraterTime::get().report("basalt mistral5");
     } catch (const std::exception& e) {
         prompt_->hold(false);
         err = e.what();
@@ -106,7 +132,32 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     }
     win_pos_ = pos0 + rows;
     win_rows_ = 0;
-    return check(err);
+    const bool good = check(err);
+    took("to the end of the pass");
+    return good;
+}
+
+// Krater: one short read before the start fills the idle VRAM (ExpertTier::fill_idle). The prompt's kernels, rocBLAS and its
+// tables come to the card at their first use: here while the prompt's whole room is free, not beside 2 GiB of copies in
+// flight with 256 MiB left. The session stays stale, so the first request starts at 0. BASALT_KRATER_COLD=1: without it.
+model::Result Session::prepare() {
+    if (prompt_->warmed || std::getenv("BASALT_KRATER_COLD") != nullptr) return {};
+    prompt_->warmed = true;
+    const int n = (int) std::min<int64_t>(1536, m_.context() - 1);
+    if (n <= chunk_from()) return {};
+    std::vector<int32_t> ids((size_t) n);
+    for (int i = 0; i < n; ++i) ids[(size_t) i] = 1000 + i * 7 % 5000;
+    model::PrefillRequest r;
+    r.tokens = ids.data(), r.n_tokens = n;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (model::Result b = prefill_chunk(r); !b.ok()) return b;
+    if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+    stale_ = true;
+    core::card_alive(true, "the warm-up read");
+    core::CodeCheck::get().changed("after the warm-up read");
+    basalt::log::info("basalt mistral5", "warm-up read of %d tokens in %.0f ms", n,
+                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return {};
 }
 
 // The prompt path's room back to the tier, before windows decode.
@@ -147,7 +198,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     stop_ = r.stop ? &r.stop : nullptr;
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
+    core::card_alive(true, "a prompt's start");
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the draft words failed"};
+    core::card_alive(true, "the prompt's draft words");
     int done = 0;
     bool windows = false;
     for (int t0 = 0; t0 < r.n_tokens;) {
@@ -175,6 +229,20 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     }
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
+    core::card_alive(true, "a prompt's chunks");
+    if (auto& z = core::KraterTime::get(); z.crumbs_on()) {
+        if (*z.outside()) basalt::log::error("basalt mistral5", "a prompt chose an expert out of range (pair %u)", *z.outside() - 1);
+        static int read = 0;
+        const std::string bad = z.first_nan();
+        if (!bad.empty()) {
+            basalt::log::error("basalt mistral5", "a prompt of %d tokens left the finite numbers first at %s", done, bad.c_str());
+            m_.check_card("after the broken prompt");
+            core::CodeCheck::get().changed("after the broken prompt");
+        }
+        if (read == 0 && std::getenv("BASALT_KRATER_TRACE")) basalt::log::info("basalt mistral5", "a good first prompt: %s", z.last_crumb().c_str());
+        z.nan_clear();
+        z.crumbs(++read < 3 || !bad.empty() || core::CardCheck::on() ? basalt::kernels::leave_word : nullptr);
+    }
     if (done == r.n_tokens) stale_ = false;
     return {};
 }
@@ -209,17 +277,30 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     const uint64_t room = enc.region_bytes();
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
-    const bool lend = tier && free_b < tier->free_floor() + room;
-    if (lend) {
+    bool lend = tier && free_b < tier->free_floor() + room;
+    auto rest = [&] {   // the tier's copies out of use
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
-            return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
+            return false;
         tier->settle();
+        return true;
+    };
+    if (lend) {
+        if (!rest()) return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
         if (!tier->lend(room))
             return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
                                               " MiB)"};
     }
-    const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
+    // the free bytes promised room, the driver gave host memory: the copies beside the homes go off the card for the encode
+    auto more_room = [&] {
+        if (!tier || lend || !rest()) return false;
+        lend = true;
+        tier->shrink();
+        return true;
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err, more_room);
+    const auto t1 = std::chrono::steady_clock::now();
     if (lend) {
         std::string rerr;
         if (!tier->reclaim(rerr, true)) return {model::Status::Error, "mistral5: " + rerr};
@@ -228,6 +309,9 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             return {model::Status::Error, "mistral5: " + rerr};
     }
     if (!encoded) return {model::Status::Error, "mistral5: " + err};
+    basalt::log::info("basalt mistral5", "a picture of %d rows encoded in %.0f ms, the experts back in %.0f ms", n_rows,
+                      std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
     grid = {};
     return {};
 }

@@ -18,6 +18,9 @@ static_assert(sizeof(Q81) == 36, "q8_1 block");
 
 /// Value i of a q8_1 row set from the warp's lanes, lane l holding value i - i % 32 + l (every lane calls it).
 __device__ __forceinline__ void q8_1_put(float xi, Q81* y, int64_t i) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)   // the sum is of the values as stored: a caller's product must not fuse into its first addition
+#endif
     float amax = fabsf(xi), sum = xi;
 #pragma unroll
     for (int o = 16; o; o >>= 1) {

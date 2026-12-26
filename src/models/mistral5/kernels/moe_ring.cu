@@ -1,5 +1,6 @@
 // src/models/mistral5/kernels/moe_ring.cu - the experts off the card: the ring that hands a window's rows to the host and the merge
 // that takes the host's rows back (basalt/models/mistral5/kernels.hpp).
+#include "basalt/core/code_unit.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include "basalt/kernels/doorbell.cuh"
@@ -82,7 +83,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
                                                                  const unsigned long long* __restrict__ tab,
                                                                  const float* host_rows, float* __restrict__ out, int width,
                                                                  MoeBell* bell, const uint32_t* seq, int n,
-                                                                 const char* warm, size_t warm_bytes, PeerLink link) {
+                                                                 const char* warm, size_t warm_bytes, PeerLink link, uint32_t* waited) {
     namespace bk = basalt::kernels;
     const int p = blockIdx.x;
     if (p >= n) {   // a warming block: the next weights into L2 while a pair waits on the host
@@ -104,8 +105,14 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     if (e < 0 || tab[e]) return;
     const bool peer = link.has != nullptr && link.has[e];   // the peer card's pair: its flag was waited for (peer_wait)
     __shared__ uint32_t taken;
+#if defined(__HIPCC__)
+    const unsigned long long w0 = waited ? (unsigned long long) wall_clock64() : 0ull;
+#endif
     if (threadIdx.x == 0)
         taken = peer ? load_flag(link.done) >= load_flag(link.sent) : bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);
+#if defined(__HIPCC__)
+    if (threadIdx.x == 0 && waited) atomicMax(waited, (uint32_t) ((unsigned long long) wall_clock64() - w0) + 1u);
+#endif
     __syncthreads();
     if (!taken) return;
     const float* src = peer ? link.rows : host_rows;
@@ -134,15 +141,21 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm, size_t warm_bytes,
-               const PeerLink& link) {
+               const PeerLink& link, uint32_t* waited) {
     if (rows <= 0) return;
     // The return buffer is shared by the layers: wait once on this stream even for a layer without peer picks, so the next
     // layer's copy cannot overwrite it while an earlier one is still in flight.
     if (link.has) peer_wait(link, stream, warm, warm_bytes);
+#if defined(__HIPCC__)
+    const int n = rows * k, warmers = 0;   // measured: warming the Infinity Cache made every window 1.4 to 3 ms longer
+#else
     const int n = rows * k, warmers = warm && warm_bytes ? kWarmBlocks : 0;
+#endif
     moe_merge_kernel<<<(unsigned) (n + warmers), kRingThreads, 0, (cudaStream_t) stream>>>(
-        ids, tab, host_rows, out, width, bell, seq, n, static_cast<const char*>(warm), warm_bytes, link);
+        ids, tab, host_rows, out, width, bell, seq, n, static_cast<const char*>(warm), warm_bytes, link, waited);
     check("moe_merge");
 }
 
 }  // namespace basalt::models::mistral5
+
+BASALT_CODE_UNIT(moe_ring)

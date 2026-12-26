@@ -117,7 +117,8 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     if vision and dialect_for(cfg["arch"]).in_engine_vision:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
-        if "vision/mmproj" not in mf.sections:
+        # Krater: the encoder is a projector GGUF of its own, or tensors of the pack that its metadata announce (Mistral 5)
+        if "vision/mmproj" not in mf.sections and not any(k.endswith(".vision.block_count") for k in meta.get("gguf_kv") or {}):
             raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
         args.append("--vision")
         cfg["vision"] = {"mode": "dynamic", "gpu": True, "engine_bin": cfg["engine_bin"]}

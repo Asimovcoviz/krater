@@ -115,6 +115,10 @@ public:
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
     /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.
     static void set_ring_depth(int slots);
+    /// Krater: the layouts made while on hold no staging ring and no gathered groups: only for chunks of at most
+    /// `resident_layout_max` tokens (0: never) while every expert is in the cache.
+    static void set_resident_layout(bool on);
+    static int64_t resident_layout_max();
     /// The ring depth of the current layout.
     int ring_depth() const;
     static double pinned_share();

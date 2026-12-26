@@ -26,6 +26,14 @@
 #include "basalt/kernels/gqa_attn.hpp"
 
 #include <cuda_runtime.h>
+#if defined(BASALT_BACKEND_HIP)
+#define cudaGraphNodeType hipGraphNodeType
+#define cudaGraphNodeTypeEmpty hipGraphNodeTypeEmpty
+#define cudaGraphNodeGetType hipGraphNodeGetType
+#define cudaGraphNodeTypeKernel hipGraphNodeTypeKernel
+#define cudaKernelNodeParams hipKernelNodeParams
+#define cudaGraphKernelNodeGetParams hipGraphKernelNodeGetParams
+#endif
 
 #include <algorithm>
 #include <cmath>

@@ -33,7 +33,7 @@ inline bool test_moe_ring() {
     ck("moe_ring buffers");
     bool ok = true;
     auto publish = [&](int r, int layer, int offset) {
-        moe_ring(di + offset * K, r, K, tab, dx + offset * W, W, layer, d->x, d->ids, &d->bell, seq, nullptr);
+        moe_ring(di + offset * K, r, K, tab, dx + offset * W, W, layer, d->x, d->ids, &d->bell, seq, nullptr); cudaStreamQuery(nullptr);   // the Windows driver batches launches: a query submits them
     };
     // A local row alone has nothing to send. Each following visit changes the bytes of every off-card row.
     publish(1, 0, 1);

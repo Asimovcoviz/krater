@@ -32,6 +32,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/core/krater_wait.hpp"
 
 #include <algorithm>
 #include "basalt/gpu/runtime.hpp"
@@ -155,13 +156,17 @@ private:
         const uint8_t* w = nullptr;
         const float* scale = nullptr;
         kernels::wgemm::Format fmt = kernels::wgemm::Format::Bf16;
+        int dq = 0;   // 8: Q8 planes with one scale a row, for q8mma::dq_run; 4: q8mma::dq4_pack's, which only dq4_run reads
     };
     struct Layer {
         Mat q, k, v, o, gate, up, down, conv_a, conv_f;
+        const void* mix_a = nullptr;   // conv_a and conv_f as krater_mix reads them (null: not in use)
+        const void* mix_f = nullptr;
         float *attn_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
     };
     struct Ring { uint16_t *k = nullptr, *v = nullptr; };
     // many rows of a Q8 projection take q8_mma.hpp's tiles, picked from `table`
+    bool dq_product(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, int T, cudaStream_t s);
     void gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
               const kernels::wgemm::Workspace& ws, cudaStream_t s,
               kernels::q8mma::Table table = kernels::q8mma::Table::Split) const;
@@ -211,9 +216,11 @@ private:
     cudaStream_t early_ = nullptr;   // commit_after's
     cudaEvent_t early_done_ = nullptr;
     void* act_ = nullptr;
+    void* dq_ = nullptr;   // act_ as int8 (q8mma::dq_quant); null: the block's projections stay on BF16
     void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
     float *x_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *tmp_ = nullptr;
+    float *x2_ = nullptr, *dyn2_ = nullptr;   // krater_mix: the residual rows and kernels it writes next to those it reads
     float *g_ = nullptr, *u_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
     float* selh_ = nullptr;
     float* mask_x_ = nullptr;   // the mask token's embedding, rows 1 .. block - 1 of every solo draft's input
@@ -241,6 +248,7 @@ private:
     float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
+    KraterWait kr_wait_;
     bool batch_synced_ = true;
     // per-slot-set CUDA graph capture for draft_batch (--exp df_batch_graph=1, default on)
     bool df_batch_graph_on_ = true;

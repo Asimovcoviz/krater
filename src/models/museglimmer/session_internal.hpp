@@ -14,7 +14,9 @@
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
+#include "basalt/core/krater_wait.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/small_copy.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -248,7 +250,12 @@ private:
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
-    cudaEvent_t stage_ev_[kStage] = {};
+    core::KraterWait stage_read_[kStage];   // the card has read the slot
+    core::KraterWait wait_;                 // a window's picks, polled
+    cudaError_t polled(core::KraterWait& w) {   // the marked end of stream_, its time as gpu_wait
+        const core::window_sync::HostSpin timed;
+        return w.wait(stream_);
+    }
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;

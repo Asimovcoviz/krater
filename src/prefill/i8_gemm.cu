@@ -20,8 +20,10 @@
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 #include <cmath>
 #include <cstdlib>
+#include "krater_gemm.cuh"
 
 namespace basalt::prefill::i8 {
+void krater_gemm_max(int64_t tokens) { krater::gemm_max_tokens() = tokens; }
 namespace {
 
 using v2i32 = int32_t __attribute__((ext_vector_type(2)));
@@ -140,8 +142,8 @@ __device__ __forceinline__ void load_planes_tile_64(
         const int b = (int)(gk >> 5);
         const uint8_t* rowp = wb + gr * basalt::kernels::i8p::kRowBytes;
         basalt::kernels::i8p::Block blk;
-        blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b));
-        blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b));
+        blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b, gr));
+        blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b, gr));
         uint32_t q[8];
         basalt::kernels::i8p::codes(blk, q);
 #pragma unroll
@@ -364,8 +366,8 @@ __device__ __forceinline__ void load_planes_tile_128_swz(
         const int b = (int)(gk >> 5);
         const uint8_t* rowp = wb + gr * basalt::kernels::i8p::kRowBytes;
         basalt::kernels::i8p::Block blk;
-        blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b));
-        blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b));
+        blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b, gr));
+        blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b, gr));
         uint32_t q[8];
         basalt::kernels::i8p::codes(blk, q);
         *out0 = make_uint4(q[0], q[1], q[2], q[3]);
@@ -399,8 +401,8 @@ __device__ __forceinline__ void load_planes_tile_128(
         const int b = (int)(gk >> 5);
         const uint8_t* rowp = wb + gr * basalt::kernels::i8p::kRowBytes;
         basalt::kernels::i8p::Block blk;
-        blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b));
-        blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b));
+        blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b, gr));
+        blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b, gr));
         uint32_t q[8];
         basalt::kernels::i8p::codes(blk, q);
 #pragma unroll
@@ -1003,8 +1005,8 @@ __global__ __launch_bounds__(256) void i8_gemm_hip_fallback_kernel(
                     const int b = (int)(k0 / 32);
                     const uint8_t* rowp = wb + gr * basalt::kernels::i8p::kRowBytes;
                     basalt::kernels::i8p::Block blk;
-                    blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b));
-                    blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b));
+                    blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b, gr));
+                    blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b, gr));
                     uint32_t q[8];
                     basalt::kernels::i8p::codes(blk, q);
 #pragma unroll
@@ -1077,6 +1079,12 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         if (seg[i].rows <= 0) continue;
         const float* ws = seg[i].scales ? seg[i].scales
             : reinterpret_cast<const float*>(static_cast<const uint8_t*>(seg[i].w) + pad16((size_t) seg[i].rows * (size_t) w_cols));
+        if (!seg[i].planes) {
+            if (const krater::GemmShape g = krater::gemm_shape(seg[i].rows, w_cols, tokens, false); g.m > 0) {
+                krater::gemm_launch<false>(g, seg[i].w, ws, seg[i].rows, w_cols, a, as, tokens, seg[i].dst, seg[i].ld_dst, (int) epi, stream);
+                continue;
+            }
+        }
         if (has_rdna) {
             if (tokens <= 16) {
                 dim3 grid((unsigned)((seg[i].rows + 63) / 64), (unsigned)((tokens + 15) / 16));

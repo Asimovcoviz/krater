@@ -34,6 +34,8 @@ struct PromptBuffers {
     std::vector<void*> owned;
     uint8_t* base = nullptr;
     size_t left = 0;
+    cudaStream_t probe = nullptr;   // Krater: large takes are checked to lie on the card, on this stream
+    bool local = true;              // ... and all did
     void* take(size_t bytes, bool& ok);
 };
 
@@ -42,6 +44,7 @@ struct ExpertBufs {
     void* sort_scr = nullptr;
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
+    bool down_by_cols = false;   // the down matrices in the column form (kernels/mxfp4_col.hpp)
     /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
     static size_t hidden_bytes(const Geometry& g, int rows);
 };
@@ -54,6 +57,10 @@ struct ExpertBufs {
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st);
+/// Its two steps, Krater: the sort, then the products of the experts [e0, e1) alone.
+void expert_sort(const Geometry& g, const ExpertBufs& b, const int32_t* ids, int rows, cudaStream_t st);
+void expert_range(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs, const unsigned long long* dn_blobs,
+                  const void* xq_lat, int64_t lat_rows, int64_t max_pairs, float* out, int e0, int e1, cudaStream_t st);
 
 class PromptPath {
 public:
@@ -90,14 +97,15 @@ public:
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
+    bool warmed = false;   // the start's warm-up read was made (Session::prepare)
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     Work& work() { return *w_; }
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
-    /// Prepare the staging buffers for a pass.
-    void start(cudaStream_t st);
+    /// Prepare the staging buffers for a pass of `rows` rows.
+    void start(cudaStream_t st, int rows);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
@@ -118,10 +126,26 @@ private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
                  cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
+    // Krater: a short pass of one chunk (prompt_mix.cpp). Copying in every expert the card lacks costs the same for 400 rows as for
+    // 3,000, and most of them have no row or a few. The host reads the layer's choices, the CPU computes the experts with
+    // the fewest rows and only the others that have any are copied in, both sides at once.
+    struct Mix;
+    std::unique_ptr<Mix> mix_;
+    int32_t* mix_ids_ = nullptr;                // device ids of a mixed pass, of the open buffers
+    bool mix_on_ = false, mix_wrote_ = false;   // this pass; the expert tables hold a mixed pass's places
+    bool mix_open(int rows, cudaStream_t st);
+    void mix_ahead(int l, int rows);
+    void mix_learn(int l, int e, int n, int rows);
+    int32_t* seen_ = nullptr;                   // pinned [n_moe][n_expert + 1]: a whole pass's choices sorted (its last chunk's bounds)
+    int seen_rows_ = 0;
+    void experts_mixed(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    std::vector<const void*> up_h_, dn_h_;      // the tables as begin() wrote them
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
-    void issue(int l, int rows);
-    size_t staging_bytes() const { return 2 * (size_t) stage_n_ * m_.stage_slot() + 4096; }
+    void issue(int q);   // part q of the pass (Part)
+    size_t seen_stride() const { return ((size_t) m_.geo().n_expert + 1 + 3) / 4 * 4; }   // carry() moves 16 bytes at a time
+    size_t staging_bytes() const { return (size_t) ring_n_ * stage_n_ * (m_.stage_slot() + 256) + 4096; }
     cudaError_t alloc_all();
+    void touch_all(cudaStream_t st);   // Krater, a test: every fresh buffer touched page by page
     bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
@@ -129,7 +153,12 @@ private:
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;
-    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
+    static constexpr int kRing = 8;   // Krater: the staging's buffers at most, a buffer one part of a layer
+    static constexpr int kParts = 4;  // the parts a layer's copied experts split into (one beside second cards)
+    static constexpr int kWideRead = 6000;   // Krater: a read of more rows is planned for wide chunks,
+    static constexpr int kWideParts = 8;     // a layer's experts in this many parts
+    bool wide_ = false;                      // the open buffers are such a read's
+    cudaEvent_t copied_[kRing] = {}, done_[kRing] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     PromptBuffers bufs_;
     bool began_ = false;
@@ -145,8 +174,23 @@ private:
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
-    uint8_t* staging_ = nullptr;
-    int stage_n_ = 0;
+    std::vector<uint8_t*> staging_;                  // blocks of stage_block_ slots
+    int stage_block_ = 1;
+    static constexpr int kStageBlock = 32;           // some 100 MiB
+    uint8_t* stage_at(int buffer, int k) const {
+        const int i = buffer * stage_n_ + k;
+        return staging_[(size_t) (i / stage_block_)] + (size_t) (i % stage_block_) * m_.stage_slot();
+    }
+    int stage_n_ = 0;                                // the experts a buffer holds
+    int ring_n_ = 2;                                 // the buffers in use
+    /// Krater: a run of a layer's experts [e0, e1) with at most stage_n_ of them off the card, copied in and computed
+    /// together. Part q of the pass uses buffer q % ring_n_, so less than a layer of staging serves a chunk; a pass of
+    /// several chunks reads a layer once a chunk and needs all its parts at once (ring_n_ >= the layer's parts).
+    struct Part {
+        int e0 = 0, e1 = 0;
+    };
+    std::vector<Part> parts_;
+    std::vector<int> part_of_;                       // [moe layers + 1] a layer's first part
     struct Staged {
         int k;
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
@@ -167,9 +211,10 @@ private:
     } bounce_;
     bool open_bounce(std::string& err);
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
-    std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    std::vector<std::vector<Staged>> ram_;           // [part] the experts copied in, by staging slot
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
+    static constexpr int kPassRows = 16384;   // Krater: the rows of a pass at most beside fixed homes (a stop waits for the pass in hand)
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
