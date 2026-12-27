@@ -210,6 +210,7 @@ void PromptPath::experts_mixed(int l, const float* lat, const int32_t* ids, int 
     carry(x.ids, ids, (size_t) P * 4, st);
     carry(x.lat, lat, (size_t) rows * LT * 4, st);
     cudaEventRecord(x.ready, st);
+    eb_.lat_f16 = false;
     mx::quantize_tokens(lat, rows, LT, LT, act_, st);
     cudaStreamQuery(st);
     if (cudaEventSynchronize(x.ready) != cudaSuccess) throw std::runtime_error("mistral5 prompt: the experts' choices did not arrive");

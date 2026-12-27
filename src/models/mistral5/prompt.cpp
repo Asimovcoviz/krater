@@ -795,13 +795,27 @@ static volatile uint32_t* trace_product(const mx::Product& p) {
     return t;
 }
 
+// Krater: a product's input into act_: unrounded FP16 rows where they fit (true), else the MXFP8 planes. act_ is sized for the planes
+// of the widest input, and the latent attention's output product is wider than FP16 rows have room for.
+bool PromptPath::feed(const float* x, int rows, int64_t K, cudaStream_t st) {
+    const size_t room = input_bytes(m_.geo(), rows_, true), f16 = (size_t) rows * (size_t) K * 2;
+    if (mx::tile16_here() && f16 <= room) {
+        mx::rows_f16(x, (int64_t) rows * K, act_, st);
+        return true;
+    }
+    if (mx::act_bytes(rows, K) > room) throw std::runtime_error("mistral5 prompt: an input of " + std::to_string(K) + " columns is past its buffer");
+    mx::quantize_tokens(x, rows, K, K, act_, st);
+    return false;
+}
+
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
     auto& crumb = core::KraterTime::get();
     plan_rows(rows, st);
     crumb.step("  block plan", st);
-    mx::quantize_tokens(x, rows, m.K, m.K, act_, st);
+    const bool af = feed(x, rows, m.K, st);
     crumb.step("  quantize", st);
     mx::Product p = one(m, act_, rows);
+    p.f16 = mx::tile16_here(), p.act_f16 = af;
     p.dst = y;
     p.ld_dst = m.rows;
     static const bool slices = std::getenv("BASALT_KRATER_SLICES") != nullptr;
@@ -826,13 +840,15 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
     plan_rows(rows, st);
-    mx::quantize_tokens(x, rows, up.K, up.K, act_, st);
+    const bool af = feed(x, rows, up.K, st);
     mx::Product u = one(up, act_, rows);
+    u.f16 = u.act_f16 = af;
     u.relu2_act = eb_.xq_h;   // H [rows][up.rows] in MXFP8 planes straight from the product
     u.relu2_rows = rows;
     u.relu2_cap = m_.geo().clamp;
     mx::run(u, st);
     mx::Product d = one(down, eb_.xq_h, rows);
+    d.f16 = mx::tile16_here();
     d.dst = y;
     d.ld_dst = down.rows;
     mx::run(d, st);
@@ -916,12 +932,14 @@ void expert_range(const Geometry& g, const ExpertBufs& b, const unsigned long lo
     up.blocks = mx::max_blocks_w4(max_pairs, NE);
     up.ids = b.tok;
     up.w_mxfp4 = true;
+    up.f16 = up.act_f16 = b.lat_f16;
     up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
     up.relu2_rows = max_pairs;
     up.relu2_cap = g.clamp;
     mx::run(up, st);
     mx::Product dn = up;
     dn.relu2_act = nullptr;
+    dn.act_f16 = false;
     dn.w_by_cols = b.down_by_cols;
     dn.blobs = dn_blobs + e0;
     dn.w_rows = LT;
@@ -939,7 +957,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     if (mix_on_) return experts_mixed(l, lat, ids, rows, out, st);
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, act_, st);
+    eb_.lat_f16 = feed(lat, rows, LT, st);
     const auto* up = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
     const auto* dn = reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE);
     const int64_t pairs = (int64_t) rows * g.n_used;

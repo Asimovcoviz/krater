@@ -72,6 +72,9 @@ struct Product {
     void* relu2_act = nullptr;
     int64_t relu2_rows = 0;
     float relu2_cap = 0.0f;
+    /// Krater, gfx11 (tile16_here()): the 128-row tile in FP16. act_f16: act holds unrounded FP16 rows [act_rows][w_cols]
+    /// (rows_f16) in place of the planes.
+    bool f16 = false, act_f16 = false;
     bool scalar_check = false;          ///< Krater, HIP: the plain scalar kernel, the reference of the parity checks (slow)
     /// Krater, a test: the plain matrix-unit product over MXFP8 weights leaves kTraceWords words a work group in host memory (grid
     /// order, trace_groups()): 1 + its blocks as read, the row bounds, its rows, the 64-column steps its first and last wave
@@ -80,6 +83,10 @@ struct Product {
 };
 
 void run(const Product& p, void* stream);
+
+bool tile16_here();
+/// n FP32 values as FP16, clamped to its range.
+void rows_f16(const float* x, int64_t n, void* act, void* stream);
 
 constexpr int kTraceWords = 8;
 int64_t trace_groups(const Product& p);

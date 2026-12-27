@@ -44,6 +44,7 @@ struct ExpertBufs {
     void* sort_scr = nullptr;
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
+    bool lat_f16 = false;        // the latent rows are FP16 rows in place of planes (mxfp8::rows_f16)
     bool down_by_cols = false;   // the down matrices in the column form (kernels/mxfp4_col.hpp)
     /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
     static size_t hidden_bytes(const Geometry& g, int rows);
@@ -140,6 +141,7 @@ private:
     int seen_rows_ = 0;
     void experts_mixed(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     std::vector<const void*> up_h_, dn_h_;      // the tables as begin() wrote them
+    bool feed(const float* x, int rows, int64_t K, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int q);   // part q of the pass (Part)
     size_t seen_stride() const { return ((size_t) m_.geo().n_expert + 1 + 3) / 4 * 4; }   // carry() moves 16 bytes at a time
