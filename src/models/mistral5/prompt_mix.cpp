@@ -189,7 +189,7 @@ void PromptPath::mix_ahead(int l, int rows) {
     const float* f = x.often.data() + (size_t) l * g.n_expert;
     core::ExpertTier* tier = m_.tier();
     for (int e = 0; e < g.n_expert; ++e)
-        if (f[e] * rows >= 1.f && tier->locate(l, e).dev == nullptr) x.ahead.push_back(e);
+        if (f[e] * rows >= 1.f && tier->locate(l, e).dev == nullptr && tier->host_blob(l, e)) x.ahead.push_back(e);
     std::stable_sort(x.ahead.begin(), x.ahead.end(), [&](int a, int b) { return f[a] > f[b]; });
     if ((int) x.ahead.size() > most) x.ahead.resize((size_t) std::max(0, most));
     for (size_t i = 0; i < x.ahead.size(); ++i)
@@ -245,7 +245,11 @@ void PromptPath::experts_mixed(int l, const float* lat, const int32_t* ids, int 
     x.n_late += n_ahead > 0 && !landed;
     for (int e = 0; e < NE; ++e) mix_learn(l, e, x.count[(size_t) e], rows);
     for (int e = 0; e < NE; ++e)
-        if (x.where[(size_t) e] != 3 && x.count[(size_t) e] > 0 && !on_card(e)) x.order.push_back(e), x.where[(size_t) e] = 2;
+        if (x.where[(size_t) e] != 3 && x.count[(size_t) e] > 0 && !on_card(e)) {
+            if (!tier->host_blob(l, e))
+                throw std::runtime_error("mistral5 prompt: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " lies neither on the card nor in RAM (moved during a read?)");
+            x.order.push_back(e), x.where[(size_t) e] = 2;
+        }
     std::stable_sort(x.order.begin(), x.order.end(), [&](int a, int b) { return x.count[(size_t) a] < x.count[(size_t) b]; });
     const Cost& c = cost();
     const int off = (int) x.order.size(), slots = half - n_ahead;

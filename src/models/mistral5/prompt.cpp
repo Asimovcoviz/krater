@@ -307,11 +307,25 @@ void PromptPath::use(int s) {
     w_->io = pass_io_[(size_t) s];
 }
 
+bool PromptPath::places_kept() const {
+    const core::ExpertTier* tier = m_.tier();
+    const int NE = m_.geo().n_expert;
+    for (size_t i = 0; i < was_on_.size(); ++i) {
+        const int l = (int) (i / NE), e = (int) (i % NE);
+        const core::ExpertTier::Source s = tier->locate(l, e);
+        if ((s.dev != nullptr) != (was_on_[i] != 0) || (s.dev && s.dev != up_h_[i]) || (!s.dev && !s.peer && !tier->host_blob(l, e))) return false;
+    }
+    return true;
+}
+
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
-    if (began_ && rows_ >= want) return true;
+    if (began_ && rows_ >= want) {
+        if (places_kept()) return true;
+        basalt::log::warn("basalt mistral5", "prompt path: experts moved between two pieces of a read, its tables are written again");
+    }
     if (began_ && !end(st, err)) return false;
     rows_ = want;
     const Geometry& g = m_.geo();
@@ -500,6 +514,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     part_of_.assign(1, 0);
     auto &up = up_h_, &dn = dn_h_;
     up.assign((size_t) NL * NE, nullptr), dn.assign((size_t) NL * NE, nullptr);
+    was_on_.assign((size_t) NL * NE, 0);
     mix_wrote_ = false;
     for (int l = 0; l < NL; ++l) {
         int k = 0, nb = 0;
@@ -534,6 +549,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 ram_.back().push_back(x);
             }
             up[(size_t) l * NE + e] = dev;
+            was_on_[(size_t) l * NE + e] = src.dev != nullptr;
             dn[(size_t) l * NE + e] = dev + L.down_off;
         }
         part_of_.push_back((int) parts_.size());
@@ -555,12 +571,14 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
     }
     began_ = true;
+    m_.experts()->hold_places(true);
     return true;
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
+    m_.experts()->hold_places(false);
     const auto t0 = std::chrono::steady_clock::now();
     cudaStreamSynchronize(st);
     budget_watch.stop();

@@ -162,6 +162,8 @@ private:
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     PromptBuffers bufs_;
     bool began_ = false;
+    bool places_kept() const;           // Krater: whether every expert still lies where begin() found it
+    std::vector<uint8_t> was_on_;       // [n_moe * n_expert] on the card then
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
