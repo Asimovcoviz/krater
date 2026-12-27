@@ -35,7 +35,7 @@ RX 7900 XTX, Ryzen 7 9800X3D, 64 GB DDR5-6400, Windows 11, single request, 128K 
 | --- | --- | ---: | ---: | ---: |
 | Qwen4-35B-A3B | **Krater** | **370** | **7,250** | **3.7 s** |
 | | llama.cpp | 145 | 3,077 | 8.7 s |
-| Mistral 5 Nano 95B-A7B | **Krater** | **160** | **4,209** | **6.0 s** |
+| Mistral 5 Nano 95B-A7B | **Krater** | **160** | **4,610** | **5.3 s** |
 | | llama.cpp | 34 | 800 | 31.8 s |
 | Muse Glimmer 1.5 30B | **Krater** | **108** | **1,539** | **16.4 s** |
 | | llama.cpp | 73 | 1,012 | 24.9 s |

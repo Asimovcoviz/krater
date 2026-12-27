@@ -47,7 +47,7 @@ Prompt of about 25K tokens:
 | Model | llama.cpp (tok/s) | Krater (tok/s) | Speedup | TTFT llama.cpp | TTFT Krater |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Qwen4-35B-A3B | 3,077 | 7,250 | 2.4x | 8.7 s | 3.7 s |
-| Mistral 5 Nano 95B-A7B | 800 | 4,209 | 5.3x | 31.8 s | 6.0 s |
+| Mistral 5 Nano 95B-A7B | 800 | 4,610 | 5.8x | 31.8 s | 5.3 s |
 | Muse Glimmer 1.5 30B | 1,012 | 1,539 | 1.5x | 24.9 s | 16.4 s |
 
 Caldera `b1a4e80` processes the Qwen4 prompt at 7,196 tok/s.

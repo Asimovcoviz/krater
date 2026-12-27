@@ -7,12 +7,13 @@ Krater is based on Caldera commit `b1a4e80`.
 - **RDNA 3 kernels:** kernels translated from CUDA are replaced by native `gfx1100` versions that use WMMA and fit the card's cache sizes. This covers attention, dense products, experts, output head and vision encoder.
 - **Fewer dispatches:** chains of small kernels are merged, because launching a kernel is expensive on Windows.
 - **Drafters:** Qwen4 uses an average of three public DFlash 2 fine-tunes. Mistral 5 Nano uses its MTP block blended with an EAGLE-3 fine-tune. Sampling keeps the target model's distribution.
-- **Mistral 5 Nano on GPU and CPU:** expert down matrices are stored by column, so columns with a zero activation (about five in six) are skipped. Prompt processing is split between CPU and GPU by measured cost, and frequently used experts stay in VRAM.
+- **Mistral 5 Nano on GPU and CPU:** expert down matrices are stored by column, so columns with a zero activation (about five in six) are skipped. Prompt processing is split between CPU and GPU by measured cost, and frequently used experts stay in VRAM. Its matrix products take unrounded FP16 inputs where the buffer allows.
 
 ## Fixes
 
 - **GPU loss on the first prompt (LiveKernelEvent 141):** registered host memory could alias device addresses in HIP on Windows. See [`host_alias.hpp`](../../include/basalt/gpu/host_alias.hpp).
 - **NaN in Qwen4 prompt chunks of 255 to 1023 tokens:** avoided with `FP4_MIN_TOKENS = 64`.
+- **Crash in Mistral 5 Nano with several images in one message:** experts could move between GPU and CPU while a prompt was still being read, and the request failed. They now keep their places until the prompt is finished.
 - **Slow wake-ups while waiting for the GPU on Windows:** replaced by a custom wait.
 
 ## Known issues
