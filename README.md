@@ -33,12 +33,17 @@ RX 7900 XTX, Ryzen 7 9800X3D, 64 GB DDR5-6400, Windows 11, single request, 128K 
 
 | Model | Engine | Generation (tok/s) | Prompt (tok/s) | TTFT |
 | --- | --- | ---: | ---: | ---: |
-| Qwen4-35B-A3B | **Krater** | **370** | **7,250** | **3.7 s** |
+| Qwen4-35B-A3B | **Krater** | **368** | **7,286** | **3.5 s** |
 | | llama.cpp | 145 | 3,077 | 8.7 s |
-| Mistral 5 Nano 95B-A7B | **Krater** | **160** | **4,610** | **5.3 s** |
+| Mistral 5 Nano 95B-A7B | **Krater** | **162** | **4,409** | **5.5 s** |
 | | llama.cpp | 34 | 800 | 31.8 s |
-| Muse Glimmer 1.5 30B | **Krater** | **108** | **1,539** | **16.4 s** |
-| | llama.cpp | 73 | 1,012 | 24.9 s |
+| Muse Glimmer 1.5 30B | **Krater** | **149** | **1,617** | **14.9 s** |
+| | llama.cpp | 73 ¹ | 1,012 | 24.9 s |
+| Muse Glimmer 1.5 30B Heretic | **Krater** | **152** | **1,616** | **14.9 s** |
+
+The Krater rows were measured on December 30, 2026 with `krater\bench.py`. Mistral 5 Nano also reads a prompt of 237K tokens at 3,477 tok/s in its 256K preset.
+
+¹ Measured with the Heretic model on a different set of tasks, so it cannot be divided into the Krater figure. On that set, an earlier Krater version reached 108 tok/s (1.5x).
 
 Quantization formats differ between the engines for Qwen4 and Muse Glimmer. See [benchmarks](docs/krater/benchmarks.md) for formats, settings, results by task and the comparison with Caldera.
 
@@ -83,6 +88,7 @@ To stop the server, run `krater\stop.ps1` the same way. The [setup guide](krater
 | --- | --- | --- | --- | ---: | --- |
 | Qwen4-35B-A3B | `qwen4` | `qwen4-128k`, `qwen4-256k` | [NVFP4](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) | 35 GB | Apache-2.0 |
 | Mistral 5 Nano 95B-A7B | `mistral` | `mistral5-nano-128k`, `mistral5-nano-256k` | [MXFP4](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) | 60 GB | [Mistral 5 Ecosystem](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) |
+| Muse Glimmer 1.5 30B | `glimmer-official` | `glimmer-official-128k`, `glimmer-official-256k` | [NVFP4](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) | 20 GB | Apache-2.0, [usage policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/blob/main/USAGE_POLICY.md) |
 | Muse Glimmer 1.5 30B Heretic (uncensored) | `glimmer` | `glimmer-128k`, `glimmer-256k` | [NVFP4](https://huggingface.co/L3Digital/Muse-Glimmer-1.5-30B-Heretic-NVFP4-Basalt) | 20 GB | Apache-2.0 |
 | Qwen4-35B-A3B Heretic v3 (uncensored) | `qwen4-uncensored` | `qwen4-uncensored-128k`, `qwen4-uncensored-256k` | [NVFP4](https://huggingface.co/Delamain21/Qwen4-35B-A3B-Uncensored-Heretic-v3-NVFP4-Basalt) | 45 GB | Apache-2.0 |
 

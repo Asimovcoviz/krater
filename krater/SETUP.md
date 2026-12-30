@@ -35,7 +35,7 @@ The compiler prints many warnings; only `error:` counts. If the PC runs out of m
 
 ```powershell
 .venv\Scripts\python.exe krater\models.py qwen4
-.venv\Scripts\python.exe krater\models.py mistral glimmer        # optional, any time later
+.venv\Scripts\python.exe krater\models.py mistral glimmer-official   # optional, any time later
 ```
 
 Add `--models E:\models` to store them elsewhere, and use the same option every time. The script
@@ -43,7 +43,8 @@ Add `--models E:\models` to store them elsewhere, and use the same option every 
 - downloads the pinned versions from Hugging Face and checks their SHA-256,
 - **Qwen4:** averages three public DFlash 2 drafters (0.34 / 0.33 / 0.33) and writes `...-krater.basalt`, the pack with that drafter. The downloaded original can be deleted afterwards,
 - **Mistral:** blends the pack's MTP block half and half with an EAGLE-3 fine-tune and writes `...basalt.mtp` beside the pack. Keep the two files together and do not rename them,
-- writes `krater\config.json` with a preset for every model it finds. Running it again replaces that file.
+- **Muse Glimmer:** `glimmer-official` is Meta's release, `glimmer` the uncensored Heretic version. Both are complete packs with their drafter and can be installed side by side.
+- The script then writes `krater\config.json` with a preset for every model it finds. Running it again replaces that file.
 
 An interrupted download continues when you run the command again.
 
@@ -67,9 +68,9 @@ Expected results on the [benchmark system](../docs/krater/benchmarks.md#setup), 
 
 | Model | Writing, average | Reading about 25k tokens |
 | :-- | --: | --: |
-| `qwen4-128k` | 350 to 380 tokens/s | about 7,000 tokens/s |
-| `mistral5-nano-128k` | 150 to 170 tokens/s | about 4,600 tokens/s |
-| `glimmer-128k` | 100 to 130 tokens/s | about 1,500 tokens/s |
+| `qwen4-128k` | 350 to 380 tokens/s | about 7,200 tokens/s |
+| `mistral5-nano-128k` | 150 to 170 tokens/s | about 4,400 tokens/s |
+| `glimmer-official-128k`, `glimmer-128k` | 140 to 160 tokens/s | about 1,600 tokens/s |
 
 Stop the server with `powershell -ExecutionPolicy Bypass -File krater\stop.ps1`. It saves open conversations first. After ten idle minutes the model leaves the video memory by itself.
 
