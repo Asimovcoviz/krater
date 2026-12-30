@@ -32,6 +32,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <type_traits>
 
 namespace basalt::spec::dflash2 {
 
@@ -104,6 +106,14 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
     const auto conv = [&](const float* x, const float* dyn, const float* base) {
         kernels::dyn_conv2(x, dyn, sh.ld_dyn, base, b.bh, R, H, sh.conv_group, s, &wsegs);
     };
+    static const char* off = std::getenv("BASALT_KRATER_CONV_ADD");
+    const bool fused = !(off && off[0] == '0');   // Krater: the convolution added to the residual in its own launch (the same bits)
+    const auto conv_add = [&](const float* x, const float* dyn, const float* base) {
+        if constexpr (std::is_same_v<X, float>)
+            if (fused) return kernels::dyn_conv2_add(x, dyn, sh.ld_dyn, base, b.x, R, H, sh.conv_group, s, &wsegs);
+        conv(x, dyn, base);
+        kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
+    };
     for (int l = 0; l < n_layers; ++l) {
         const LayerVecs D = ops.layer(l);
         // attention, optionally through the dynamic convolution (DFlash 2)
@@ -136,8 +146,7 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
         kernels::gqa_window_attn_segs(b.bqo, sh.n_head, sh.n_kv, sh.head_dim, gs, S, b.battn, cells, b.bao, s, true);
         ops.prod(Kind::O, l, ops.act(Kind::O, l, b.bao, AQ, R), b.tmp, R);
         if (has_conv) {
-            conv(b.tmp, b.dyn + 2 * groups, D.base_a + 2 * H);
-            kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
+            conv_add(b.tmp, b.dyn + 2 * groups, D.base_a + 2 * H);
         } else {
             kernels::add_scaled(b.x, b.tmp, nullptr, (int64_t) R * H, s);
         }
@@ -152,8 +161,7 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
         }
         ops.prod(Kind::Down, l, ops.act(Kind::Down, l, b.h, ops.ff(), R), b.tmp, R);
         if (has_conv) {
-            conv(b.tmp, b.dyn + 2 * groups, D.base_f + 2 * H);
-            kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
+            conv_add(b.tmp, b.dyn + 2 * groups, D.base_f + 2 * H);
         } else {
             kernels::add_scaled(b.x, b.tmp, nullptr, (int64_t) R * H, s);
         }

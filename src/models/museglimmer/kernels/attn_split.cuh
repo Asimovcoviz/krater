@@ -13,6 +13,7 @@
 namespace basalt::models::museglimmer {
 
 constexpr int kMaxChunks = 64;     // chunks a row's keys split into at most
+constexpr int kG11Slices = 72;     // slices a row has at most in attn_g11.cu
 constexpr int kMinChunk = 16;      // keys a chunk holds at least
 
 // Where a call of `rows` rows keeps its chunks' (max, sum) pairs in the scratch, in floats.

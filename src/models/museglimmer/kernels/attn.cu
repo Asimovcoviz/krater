@@ -15,6 +15,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -243,7 +244,9 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
         stq_detail::split128_hi(v, wmax, reinterpret_cast<__half*>(a.stq_hi), a.stq_inv, 0, a.stq_r0 + r, a.stq_T,
                                 sh.n_head * hd, head, (unsigned) d);
     } else {
-        static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
+        uint16_t* p = static_cast<uint16_t*>(a.act) + (((size_t) r * sh.n_head + head) * hd + d);
+        if (a.act_f16) *reinterpret_cast<__half*>(p) = __float2half_rn(o);
+        else *p = bk::bf16_from_f32(o);
     }
 }
 
@@ -303,7 +306,7 @@ void tree_compact(const TreeCompact& t, void* stream) {
     check("tree_compact");
 }
 
-size_t attn_scratch_floats(int rows, int n_head, int hd) { return (size_t) rows * n_head * kMaxChunks * (hd + 2); }
+size_t attn_scratch_floats(int rows, int n_head, int hd) { return (size_t) rows * n_head * std::max(kMaxChunks, kG11Slices) * (hd + 2); }
 
 void attn_decode(const Attn& a, int rows, void* stream) {
     if (rows <= 0) return;

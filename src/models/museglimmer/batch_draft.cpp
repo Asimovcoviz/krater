@@ -87,7 +87,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             spec::dflash2::Scratch<float> sc;
             sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bh = d.bh, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
             sc.battn = d.battn, sc.bao = d.bao, sc.tmp = d.tmp, sc.h = d.h, sc.bpos = d.bpos;
-            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s};
+            const bool f16 = m_.striped();
+            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, f16 ? d.row_inv : nullptr};
             spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
             // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
             const float* rows = d.x + E;
@@ -97,12 +98,15 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 rows = d.tmp;
             }
             stage_time("D attn+conv", s);
-            wg::norm_pack(rows, w.norm, dg.eps, E, Rh, d.act, nullptr, s);
+            if (f16) wg::norm_pack_f16(rows, w.norm, dg.eps, E, Rh, d.act, nullptr, w.f_norm, s);
+            const void* sel_act = f16 ? d.act_h : d.act;   // the selector's BF16 product keeps bf16 rows
+            wg::norm_pack(rows, w.norm, dg.eps, E, Rh, const_cast<void*>(sel_act), nullptr, s);
             const Mat& hm = m_.head();
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
             c.K = E;
             c.m[0] = {hm.w, hm.rows, hm.scale, d.hraw, hm.rows};
+            if (f16) c.striped = c.act_f16 = true, c.act_inv = 1.0f / w.f_norm;
             wg::gemm(c, d.act, Rh, sh.ws, s);
             stage_time("D head", s);
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
@@ -113,7 +117,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cs.fmt = wg::Format::Bf16;
             cs.K = E;
             cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
-            wg::gemm(cs, d.act, Rh, sh.ws, s);
+            wg::gemm(cs, sel_act, Rh, sh.ws, s);
             stage_time("D selector weights", s);
         }
         for (int k = 0; k < S; ++k) {   // each block's path through its candidates, then its drafts to its session
@@ -164,8 +168,9 @@ void Session::batch_commit(const model::BatchView& v) {
     DraftScratch& d = sh_->draft;
     const cudaStream_t s = v.stream;
     const int R = v.w.rows, E = g_.n_embd;
-    wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s);
-    DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, s};
+    if (m_.striped()) wg::norm_pack_f16(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, w.f_hidden, s);
+    else wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s);
+    DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, s, m_.striped() ? d.row_inv : nullptr, w.f_hidden};
     const spec::dflash2::Shape sh = draft_shape(g_);
     kernels::PrepSegs ps;
     ps.n = v.n;

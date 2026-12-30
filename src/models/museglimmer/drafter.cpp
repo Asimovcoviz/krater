@@ -12,10 +12,12 @@ namespace basalt::models::museglimmer {
 namespace {
 
 // A tap's rows (bf16 in `act`) through its block of the feature projection, added into `dacc` (tap 0 writes it).
+// `row_inv` (the model's striped()): FP16 rows with their factors there.
 void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, void* act, float* dacc, float* tmp,
-              const wg::Workspace& ws, cudaStream_t s) {
-    wg::pack(x, E, E, rows, act, s);
+              const wg::Workspace& ws, cudaStream_t s, float* row_inv) {
     wg::Call c;
+    if (row_inv) wg::pack_f16(x, E, E, rows, act, row_inv, s), c.striped = c.act_f16 = true, c.row_inv = row_inv;
+    else wg::pack(x, E, E, rows, act, s);
     c.fmt = wg::Format::Nvfp4;
     c.K = E;
     c.m[0] = {w.fc[j].w, w.fc[j].rows, w.fc[j].scale, j == 0 ? dacc : tmp, E};
@@ -25,9 +27,10 @@ void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, voi
 
 // The context of n rows (dacc: their projected taps) into the session's rings at pos ..
 void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const float* dacc, int n, int64_t pos, void* act, float* k,
-                 float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s) {
-    DraftOps ops{w, g, act, nullptr, ws, s};
-    wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
+                 float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s, float* row_inv) {
+    DraftOps ops{w, g, act, nullptr, ws, s, row_inv, w.f_hidden};
+    if (row_inv) wg::norm_pack_f16(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, w.f_hidden, s);
+    else wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s);
     note_commit(ds, pos, n);
 }
@@ -37,7 +40,7 @@ void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const
 void Session::drafter_tap(int j, const float* x, int rows) {
     if (!m_.has_drafter() || (view_ && no_context(*view_))) return;
     DraftScratch& d = x_->draft;
-    tap_into(m_.drafter(), j, x, rows, g_.n_embd, d.dact, d.dacc, d.dtmp, x_->ws, stream_);
+    tap_into(m_.drafter(), j, x, rows, g_.n_embd, d.dact, d.dacc, d.dtmp, x_->ws, stream_, m_.striped() ? d.row_inv : nullptr);
 }
 
 // A chunk's taps and its commit run the prompt path's products (the BF16 tensor cores over the weights' values, as its
@@ -102,7 +105,7 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
     if (!ds_) return;
     DraftScratch& d = x_->draft;
     fill_positions(d.cpos, n, pos, s);
-    commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
+    commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s, m_.striped() ? d.row_inv : nullptr);
 }
 
 void Session::draft_reset(int64_t pos) {

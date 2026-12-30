@@ -325,6 +325,9 @@ public:
     /// Krater: the rows a window of copied text (prompt lookup) may hold; at least max_window(), the drafter's own. A long
     /// match is kept for many tokens where the drafter's chain has long ended, so the wider window pays there alone.
     virtual int max_copy_window() const { return max_window(); }
+    /// Krater: a lone slot's one wider window for copied text whose match has long held (batch_round.cpp); 0: none. No size
+    /// in between: those cost nearly as much.
+    virtual int wide_copy_window() const { return 0; }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
     virtual int max_verify_window() const { return max_window(); }

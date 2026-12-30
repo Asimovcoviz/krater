@@ -106,18 +106,20 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
     }
 }
 
-void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
+void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st, float f,
+                      const float* row_inv) {
     wg::Call c;
     c.fmt = wg::Format::Nvfp4;
     c.K = m.K;
     c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
     c.n = 1;
+    if (m_.striped()) c.striped = c.act_f16 = true, c.act_inv = 1.0f / f, c.row_inv = row_inv;
     wg::gemm(c, act, rows, x.ws, st);
 }
 
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
-// weights against bf16 activations (A16).
+// weights against bf16 activations (A16), or FP16 ones of a power of two times the value (Krater: the model's striped()).
 void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree) {
     Shared& x = *x_;
     const int E = g_.n_embd;
@@ -126,13 +128,15 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
     stage_time(nullptr, stream_);
     const Mat& em = m_.embedding();
     embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
-    wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+    if (m_.striped()) wg::norm_pack_f16(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, m_.layer(0).f_attn, stream_);
+    else wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     stage_time("a embedding", stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
     if (head <= 0) return;
-    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
+    if (m_.striped()) wg::pack_f16(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, x.row_inv, stream_);
+    else wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    product(x, hm, x.hraw, hm.rows, head, x.act, stream_, 1.0f, x.row_inv);
     stage_time("k head", stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
     stage_time("l softcap", stream_);
@@ -146,11 +150,12 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
+    const bool f16 = m_.striped();
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
-        else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        else product(x, w.qgkv, x.qg, QG, rows, x.act, st, w.f_attn);
         stage_time("b qgkv", st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
@@ -170,6 +175,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         a.max_keys = s.window > 0 ? s.window : full_keys;
         a.scratch = x.attn_scr;
         a.act = x.act;
+        a.act_f16 = f16;
         a.tree = p.tree;
         if (w.stq_o.blob) {
             a.stq_suh = w.stq_o.suh();
@@ -184,7 +190,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         stage_time("f o", st);
         // the post-attention norm and residual, then the MLP's input
-        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
+        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st, f16 ? w.f_ffn : 0.0f);
         stage_time("g add_norm", st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
         if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
@@ -203,16 +209,18 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             c.n = 2;
             c.epi = wg::Epilogue::SwiGLU;
             c.act_out = x.act_h;
+            if (f16) c.striped = c.act_f16 = true, c.act_inv = 1.0f / w.f_ffn, c.out_f = w.f_down;
             wg::gemm(c, x.act, rows, x.ws, st);
             stage_time("h gate+up", st);
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
-            else product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            else product(x, w.down, x.mlp, E, rows, x.act_h, st, w.f_down);
         }
         stage_time("i down", st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
             fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            if (f16) fe.act_f = m_.layer(l + 1).f_attn;
         } else {
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
@@ -236,7 +244,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     sp.logit_bias = draws_.bias();
     history_len_ = r.history != nullptr ? r.history_len : 0;
     if (history_len_ > 0) {
-        const size_t n = (size_t) kRows * history_len_;
+        const size_t n = (size_t) own_rows() * history_len_;
         if (d_hist_len_ < n) {
             bool ok = true;
             d_hist_ = (int32_t*) alloc(n * 4, ok);

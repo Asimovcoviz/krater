@@ -22,8 +22,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::museglimmer {
@@ -66,7 +68,7 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
 }
 
 namespace {
-uint64_t logits_bytes(const Geometry& g) { return (uint64_t) kRows * g.n_vocab * 4 + 1024; }
+uint64_t logits_bytes(const Geometry& g) { return (uint64_t) own_rows() * g.n_vocab * 4 + 1024; }
 uint64_t ring_stride(const DraftGeometry& d) { return ((uint64_t) draft_ring_cells(d) * d.n_kv * d.hd * 2 + 255) & ~(uint64_t) 255; }
 }  // namespace
 
@@ -447,7 +449,86 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     return {};
 }
 
+// Krater: the matrices from the pack's planes to strips of 16 rows, in place through one buffer that is gone
+// before the caches are made, and the factors of the products' FP16 inputs.
+bool MuseGlimmerModel::stripe(std::string& err) {
+    namespace wg = basalt::kernels::wgemm;
+    const char* e = std::getenv("BASALT_KRATER_STRIPS");
+    if ((e && e[0] == '0') || cut_.split() || pack_.has_stq || !prompt_g11_here() || !wg::strips_here()) return true;
+    std::vector<const Mat*> all = {&head_};
+    for (const LayerWeights& w : layers_) all.insert(all.end(), {&w.qgkv, &w.o, &w.gate, &w.up, &w.down});
+    if (draft_) {
+        for (const Mat& m : draft_->fc) all.push_back(&m);
+        for (const DraftLayer& L : draft_->layers) all.insert(all.end(), {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down});
+    }
+    // the factors: a normed row's values are at most sqrt(E) |w|, so nothing can leave FP16; the SwiGLU's have the release's
+    // calibrated largest value (6 * 448 input scales), with room for 1,024 times that (FP16 keeps ten bits down to 2^-20 of it)
+    const int64_t E = pack_.geo.n_embd;
+    std::vector<float> v((size_t) E);
+    const auto below = [](float top, float most) { return most > 0.f && std::isfinite(most) ? std::exp2(std::floor(std::log2(top / most))) : 1.f; };
+    bool ok = true;
+    const auto normed = [&](const float* w) {
+        ok = ok && cudaMemcpy(v.data(), w, v.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        float most = 0.f;
+        for (const float x : v) most = std::max(most, std::fabs(x));
+        return below(65000.f, most * std::sqrt((float) E));
+    };
+    for (LayerWeights& w : layers_) {
+        float s = 0.f;
+        ok = ok && cudaMemcpy(&s, w.in_down, 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        w.f_attn = normed(w.attn_norm), w.f_ffn = normed(w.ffn_norm), w.f_down = below(65504.f / 1024.f, s * 6.f * 448.f);
+    }
+    if (draft_) draft_->f_hidden = normed(draft_->hidden_norm), draft_->f_norm = normed(draft_->norm);
+    if (!ok) {
+        cudaGetLastError();
+        err = "cannot read the norms for the window products' factors";
+        return false;
+    }
+    // The buffer is as large as the prompt path's, which is made next: HIP keeps a freed block and gives it out whole (one of the
+    // head's 722 MiB went to the prompt path's 483 and the KV pool lost the rest).  A larger matrix goes in parts, last rows
+    // first: a row's strip bytes (9 K / 16) lie past the codes (K / 2) of every row before it, and the scales are all in the buffer.
+    namespace np = basalt::kernels::nvfp4p;
+    const uint64_t room_b = PromptPath::bytes(pack_.geo, has_drafter(), false);
+    for (const Mat* m : all)
+        if ((uint64_t) m->rows * m->K / 16 + 64 * m->K > room_b) return true;   // no pack has such a matrix
+    uint8_t* room = nullptr;
+    if (cudaMalloc((void**) &room, room_b) != cudaSuccess || !room) {
+        cudaGetLastError();
+        basalt::log::warn("basalt museglimmer", "no %.0f MiB free to lay the matrices in strips: the slower window products run", (double) room_b / (double) kMiB);
+        return true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    cudaStream_t st = nullptr;
+    ok = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess;
+    for (const Mat* m : all) {
+        const auto w = const_cast<uint8_t*>(m->w);
+        const int64_t K = m->K;
+        const uint64_t sc = (uint64_t) m->rows * K / 16;
+        ok = ok && cudaMemcpyAsync(room, w + np::scale_offset(m->rows, K), sc, cudaMemcpyDeviceToDevice, st) == cudaSuccess;
+        const int64_t part = (int64_t) ((room_b - sc) / (uint64_t) (64 * K)) * 128;
+        for (int64_t r1 = m->rows; ok && r1 > 0;) {
+            const int64_t r0 = std::max<int64_t>(0, r1 - part);
+            ok = cudaMemcpyAsync(room + sc, w + r0 * (K / 2), (size_t) ((r1 - r0) * (K / 2)), cudaMemcpyDeviceToDevice, st) == cudaSuccess;
+            if (ok) wg::to_strips(room + sc, room + r0 * K / 16, r1 - r0, K, w + r0 * K / 16 * 9, st);
+            r1 = r0;
+        }
+    }
+    ok = ok && cudaStreamSynchronize(st) == cudaSuccess && cudaGetLastError() == cudaSuccess;
+    if (st) cudaStreamDestroy(st);
+    cudaFree(room);
+    if (!ok) {
+        cudaGetLastError();
+        err = "laying the matrices in strips failed";
+        return false;
+    }
+    striped_ = true;
+    basalt::log::info("basalt museglimmer", "%zu matrices in strips of 16 rows for the window products: %.0f ms, %.0f MiB of the card meanwhile",
+                      all.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), (double) room_b / (double) kMiB);
+    return true;
+}
+
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    if (std::string err; !stripe(err)) return {model::Status::Error, "museglimmer: " + err};
     const int cards = cut_.cards();
     clear_streams_.assign((size_t) cards, nullptr);
     for (int c = 0; c < cards; ++c) {

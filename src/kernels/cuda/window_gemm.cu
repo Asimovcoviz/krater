@@ -7,6 +7,7 @@
 #if !defined(BASALT_BACKEND_HIP)
 #include <cuda_bf16.h>
 #endif
+#include <cuda_fp16.h>
 
 #include <algorithm>
 #include <atomic>
@@ -168,9 +169,14 @@ __global__ void __launch_bounds__(kPackVecThreads) norm_pack_bf16_vec8_kernel(co
 // A row of up to kPackHeld values a thread: its weights are read before the wait (they are constant) and its values once,
 // kept in registers for the second pass; longer rows loop.  The sums and products are rms_norm_rows' in its order.
 constexpr int kPackHeld = 16;
-template <class X>
+__device__ __forceinline__ uint16_t half_bits(float v) {
+    const __half h = __float2half_rn(v);
+    return *reinterpret_cast<const uint16_t*>(&h);
+}
+// HALF: the rows as FP16 of value * f, else bf16 (f unused)
+template <class X, bool HALF = false>
 __global__ void __launch_bounds__(kPackThreads) norm_pack_kernel(const X* x, const float* __restrict__ w, float eps,
-                                                                 int64_t K, uint16_t* out, float* xn) {
+                                                                 int64_t K, uint16_t* out, float* xn, float f) {
     __shared__ float red[32];
     pdl_launch_dependents();
     const int tid = threadIdx.x, bd = blockDim.x;
@@ -197,7 +203,7 @@ __global__ void __launch_bounds__(kPackThreads) norm_pack_kernel(const X* x, con
             if (j < n) {
                 const float v = xv[j] * inv * wv[j];
                 if (yr) yr[tid + j * bd] = v;
-                o[tid + j * bd] = bf16_bits(v);
+                o[tid + j * bd] = HALF ? half_bits(v * f) : bf16_bits(v);
             }
         return;
     }
@@ -207,8 +213,29 @@ __global__ void __launch_bounds__(kPackThreads) norm_pack_kernel(const X* x, con
     for (int64_t c = tid; c < K; c += bd) {
         const float v = widen(xr[c]) * inv * w[c];
         if (yr) yr[c] = v;
-        o[c] = bf16_bits(v);
+        o[c] = HALF ? half_bits(v * f) : bf16_bits(v);
     }
+}
+
+// a block a row: its largest |value| (exponent e), then FP16 of value * 2^(14 - e)
+__global__ void __launch_bounds__(kPackThreads) pack_f16_kernel(const float* __restrict__ x, int64_t ld_x, int64_t K, uint16_t* __restrict__ out,
+                                                                float* __restrict__ row_inv) {
+    __shared__ float top[kPackThreads / 32];
+    const float* xr = x + (int64_t) blockIdx.x * ld_x;
+    uint16_t* o = out + (int64_t) blockIdx.x * K;
+    float m = 0.0f;
+    for (int64_t c = threadIdx.x; c < K; c += kPackThreads) m = fmaxf(m, fabsf(xr[c]));
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+    if ((threadIdx.x & 31) == 0) top[threadIdx.x >> 5] = m;
+    __syncthreads();
+    m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kPackThreads / 32; ++i) m = fmaxf(m, top[i]);
+    const int e = max((int) (__float_as_uint(m) >> 23) - 127, -100);   // an empty row: any factor
+    const float f = __uint_as_float((uint32_t) (14 - e + 127) << 23);
+    for (int64_t c = threadIdx.x; c < K; c += kPackThreads) o[c] = half_bits(xr[c] * f);
+    if (threadIdx.x == 0) row_inv[blockIdx.x] = __uint_as_float((uint32_t) (e - 14 + 127) << 23);
 }
 
 // ---- the plan
@@ -379,8 +406,20 @@ void pack(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* strea
 
 void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream) {
     if (T <= 0) return;
-    launch_pdl(norm_pack_kernel<float>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K, (uint16_t*) act, xn);
+    launch_pdl(norm_pack_kernel<float>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K, (uint16_t*) act, xn, 1.0f);
     check("window gemm: norm_pack");
+}
+
+void norm_pack_f16(const float* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, float f, void* stream) {
+    if (T <= 0) return;
+    launch_pdl(norm_pack_kernel<float, true>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K, (uint16_t*) act, xn, f);
+    check("window gemm: norm_pack_f16");
+}
+
+void pack_f16(const float* x, int64_t ld_x, int64_t K, int T, void* act, float* row_inv, void* stream) {
+    if (T <= 0) return;
+    pack_f16_kernel<<<(unsigned) T, kPackThreads, 0, (cudaStream_t) stream>>>(x, ld_x, K, (uint16_t*) act, row_inv);
+    check("window gemm: pack_f16");
 }
 
 void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream) {
@@ -392,7 +431,7 @@ void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, v
                    reinterpret_cast<uint4*>(act), reinterpret_cast<float4*>(xn));
     } else {
         launch_pdl(norm_pack_kernel<uint16_t>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K,
-                   (uint16_t*) act, xn);
+                   (uint16_t*) act, xn, 1.0f);
     }
     check("window gemm: norm_pack");
 }
@@ -405,8 +444,20 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
     tickets = p.ks > 1 ? (size_t) p.tiles : 0;
 }
 
+// BASALT_KRATER_WG=0: the release's window products
+static bool g11_on() {
+    static const bool on = [] { const char* e = std::getenv("BASALT_KRATER_WG"); return !e || std::atoi(e) != 0; }();
+    return on;
+}
+
+bool strips_here() { return g11_on() && detail::nvfp4_g11_strips(Call{}, nullptr, 0, nullptr); }
+
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
+    if (c.striped || c.act_f16) {   // no other kernel reads strips: anything it does not take ends here
+        if (!c.striped || !c.act_f16 || !detail::nvfp4_g11_strips(c, act, T, stream)) refuse("a striped call this card or shape does not take", c);
+        return check("window gemm: g11 strips");
+    }
     const int groups = (T + kRows - 1) / kRows;
     if (groups > 1 && c.fmt == Format::F8) {   // FP8 slices K inside a block: its row groups run as calls of their own
         for (int r0 = 0; r0 < T; r0 += kRows) {
@@ -429,8 +480,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         if (c.fmt == Format::Nvfp4 && c.m[i].rows % 128 != 0) refuse("NVFP4 rows not a multiple of 128", c);
         if (c.m[i].row_scales && c.fmt != Format::F8) refuse("a scale per row on a matrix other than F8", c);
     }
-    static const bool g11 = [] { const char* e = std::getenv("BASALT_KRATER_WG"); return !e || std::atoi(e) != 0; }();
-    if (g11 && detail::nvfp4_g11(c, act, T, stream)) return check("window gemm: g11");
+    if (g11_on() && detail::nvfp4_g11(c, act, T, stream)) return check("window gemm: g11");
     const int64_t pr = part_rows(c);
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);

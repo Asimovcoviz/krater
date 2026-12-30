@@ -1118,6 +1118,36 @@ int run_grammar_guard_test() {
             std::string forced2;
             for (int i = 0; i < r_ext.n; ++i) forced2 += cpv.vocab->bytes(d2[i]);
             CHECK(forced2 == "topic\"");
+            // Krater: a wide copy window, 31 drafts with room to append only up to 15 (batch_round.cpp). Every draft is checked,
+            // a break past the 15th keeps the legal ones and appends nothing, and no result reaches past the 31.
+            {
+                Guard gw(cpv);
+                CHECK(gw.begin(bench_schema, nullptr, 0, err));
+                CHECK(scan_text(gw, "{\"topic\":\"") == -1);
+                for (const int broken : {0, 14, 15, 16, 30, -1}) {
+                    int32_t dw[32];
+                    std::fill(dw, dw + 32, (int32_t) ('a' - 32));
+                    if (broken >= 0) dw[broken] = 95;   // a raw newline is not allowed inside a JSON string
+                    dw[31] = -7;                      // guard value
+                    const auto rw = gw.refine_drafts(dw, 31, 15, true, true, false, 31);
+                    const int want = broken < 0 ? 31 : broken;
+                    CHECK(rw.kept == want && rw.n == want && !rw.added && rw.pruned == (broken >= 0) && dw[31] == -7);
+                    for (int i = 0; i < want; ++i) CHECK(dw[i] == 'a' - 32);
+                }
+                // the same where the grammar forces what follows: behind `","` only `summary"` can come
+                const std::string value = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                for (const int broken : {0, 9, 11, 12, 14, 15, 16, 28}) {   // `broken` letters, then `","`, then a letter no key has
+                    int32_t dw[34];
+                    int n = 0;
+                    for (char ch : value.substr(0, (size_t) broken) + "\",\"") dw[n++] = (int32_t) ch - 32;
+                    const int want = std::min(n, 31);
+                    while (n < 34) dw[n++] = 'Z' - 32;
+                    dw[31] = -7;
+                    const auto rw = gw.refine_drafts(dw, 31, 15, true, true, false, 31);
+                    CHECK(rw.kept == want && rw.pruned == (want < 31) && dw[31] == -7);
+                    CHECK(rw.added == (want < 15) && rw.n == (want < 15 ? std::min(15, want + 8) : want));
+                }
+            }
             // Post-redraw scan continuation: count_window=false advances grammar without incrementing windows().
             const int64_t w0 = g.windows();
             const int32_t bad_and_forced[4] = {'x' - 32, 'o' - 32, 'p' - 32, 'i' - 32};

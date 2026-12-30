@@ -11,15 +11,25 @@
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/kernels/window_segs.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace basalt::models::museglimmer {
 
 constexpr int kRows = 16;          ///< rows of a decode window (one conversation's or a batch's): the products' columns
+constexpr int kCopyRows = 32;      ///< Krater: rows of a lone conversation's window of copied text (session_internal.hpp wide_copy_window)
 constexpr int kBatchRows = 64;     ///< the widest batch window
 /// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
 constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kRows, kBatchRows); }
+/// The rows a session's own window runs in one forward: kCopyRows, or kRows with BASALT_KRATER_COPY32=0 (measuring).
+inline int own_rows() {
+    static const char* v = std::getenv("BASALT_KRATER_COPY32");
+    return v && v[0] == '0' ? kRows : kCopyRows;
+}
+/// The rows the main forward scratch holds: a lone conversation with a drafter copies text in windows of own_rows().
+inline int scratch_rows(int sessions, bool drafter) { return sessions <= 1 && drafter ? std::max(window_rows(sessions), own_rows()) : window_rows(sessions); }
 constexpr int kHeadDim = 128;      ///< every layer's head width
 constexpr int kMaxHeads = 32;      ///< query heads a layer may have
 constexpr int kMaxGroup = 16;      ///< query heads per key/value head
@@ -152,6 +162,7 @@ struct Attn {
     int64_t max_keys = 0;
     float* scratch = nullptr;            ///< attn_scratch_floats
     void* act = nullptr;                 ///< the gated output as the next product's bf16 rows (window_gemm.hpp)
+    bool act_f16 = false;                ///< Krater: as FP16 rows instead (an average of fp16 values times a sigmoid: it fits)
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
     const uint16_t* stq_suh = nullptr;   ///< optional fused STQ attn_o input Hadamard+scale (head_dim == 128)
     uint16_t* stq_hi = nullptr;          ///< StqDecodeScratch::act_hi (tile-major, stride stq_T rows)
@@ -205,8 +216,9 @@ void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const 
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// add_norm, then rms(x[r]) * w_next (eps_next) as bf16 rows of window_gemm.hpp into `act`: the bits of add_norm followed
 /// by wgemm::norm_pack, in one kernel.
+/// Krater: `f` > 0: `act` as FP16 rows of value * f (wgemm::norm_pack_f16's).
 void add_norm_pack(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next, void* act, int rows,
-                   int width, void* stream);
+                   int width, void* stream, float f = 0.0f);
 /// The feed-forward's end: x = x + rms(mlp) * n_post (eps_post); with `next_w`, then the next step's input
 /// rms(x) * next_w (eps): as bf16 rows of window_gemm.hpp into `act`, or as fp32 rows into `xn`.
 struct FfnEnd {
@@ -217,6 +229,7 @@ struct FfnEnd {
     const float* next_w = nullptr;
     void* act = nullptr;
     float* xn = nullptr;
+    float act_f = 0.0f;   ///< Krater: > 0: `act` as FP16 rows of value * act_f
 };
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)
@@ -224,16 +237,17 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
 
 /// Krater (gfx11): a prompt chunk's NVFP4 products with FP16 activations act[tokens][K] = value * f (kernels/prompt_g11.cu).
-/// dst[t * ld + r] = scale * sum w[r][k] value[t][k]; rows a multiple of 128, K of 64.
+/// dst[t * ld + r] = scale * sum w[r][k] value[t][k]; rows a multiple of 128, K of 64.  `striped`: the matrices lie in strips
+/// (window_gemm.hpp to_strips); the same bits.
 bool prompt_g11_here();
 void prompt_g11_product(const void* w, const float* scale, int64_t rows, int64_t K, const uint16_t* act, float f, int tokens, float* dst,
-                        int64_t ld, void* stream);
+                        int64_t ld, void* stream, bool striped = false);
 /// Only the matrix's rows r0 .. r0 + rows - 1 (multiples of 128), at their places in dst.
 void prompt_g11_rows(const void* w, const float* scale, int64_t all_rows, int64_t r0, int64_t rows, int64_t K, const uint16_t* act, float f,
-                     int tokens, float* dst, int64_t ld, void* stream);
+                     int tokens, float* dst, int64_t ld, void* stream, bool striped = false);
 /// dst[t][r] = FP16 of out_f * silu(gate) * up, saturated.
 void prompt_g11_swiglu(const void* gate, const void* up, const float* sg, const float* su, int64_t rows, int64_t K, const uint16_t* act,
-                       float f, int tokens, uint16_t* dst, float out_f, void* stream);
+                       float f, int tokens, uint16_t* dst, float out_f, void* stream, bool striped = false);
 /// out = FP16 of f * x, or with `w` of f * rms(x) * w; saturated.
 void prompt_g11_f16(const float* x, const float* w, float eps, int rows, int cols, float f, uint16_t* out, void* stream);
 

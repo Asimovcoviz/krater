@@ -23,6 +23,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.qg = f(R * QG), s.qp = f(R * qd);
     s.act = a(wg::act_bytes(std::max<int64_t>(E, qd)));
     s.act_h = a(wg::act_bytes(g.n_ff));
+    s.row_inv = f(R);
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
     s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
@@ -49,8 +50,8 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
 // the session's fixed region of the pool).
 template <class A>
 void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&& a) {
-    pick = (int32_t*) a(4 * 32);
-    lp = (float*) a((bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4);
+    pick = (int32_t*) a(4 * 3 * kCopyRows);   // the picks, row_logprobs' picks, resample_row's
+    lp = (float*) a((bk::row_logprobs_scratch_floats(own_rows(), g.n_vocab) + (size_t) own_rows() * bk::kLogprobStride) * 4);
     const DraftGeometry& d = g.draft;
     if (!ds || d.layers == 0) return;
     ds->cells = draft_ring_cells(d);
@@ -74,7 +75,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions, bool draf
     };
     {
         Shared s;
-        lay_shared(s, g, window_rows(sessions), sessions > 1, count, true, use_draft, pack.has_stq);
+        lay_shared(s, g, scratch_rows(sessions, use_draft), sessions > 1, count, true, use_draft, pack.has_stq);
         if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq);   // the side scratch
     }
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq));
@@ -86,6 +87,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions, bool draf
 }
 
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq) {
+    const bool use_draft = drafter && g.draft.layers > 0;
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -93,8 +95,8 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
         return mark;
     };
     Shared s;
-    lay_shared(s, g, window_rows(sessions), false, count, false, false, has_stq);
-    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq));
+    lay_shared(s, g, scratch_rows(sessions, use_draft), false, count, false, false, has_stq);   // the main card's rows (split_init)
+    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, has_stq));
 }
 
 bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head) {
@@ -202,7 +204,7 @@ bool Session::init(std::string& err) {
         if (!took) cudaGetLastError();
         return p;
     });
-    if (ok && cudaMallocHost((void**) &pick_h_, 4 * 32) != cudaSuccess) ok = false;
+    if (ok && cudaMallocHost((void**) &pick_h_, 4 * kCopyRows) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(pick_h_);
     if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(io_h_);

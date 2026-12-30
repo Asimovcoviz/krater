@@ -34,6 +34,10 @@ namespace bk = basalt::kernels;
 
 constexpr int HD = kHeadDim, KS = HD / 16, G = 16;   // query heads a key/value head
 constexpr int kKLd = HD + 8, kVLd = 32 + 8;          // halves a key's row and a value dim's 32 keys take in shared memory
+// From kEvenFrom on a global layer's row has kEven slices of one length, not a power of two's 33 to 64: two key/value heads
+// times 72 blocks are the 144 the card holds at once, so 8 rows are one full round (below, the longer merge costs more).
+constexpr int kEven = 72, kEvenFrom = 65536;
+static_assert(kEven <= kG11Slices);
 
 struct G11 {
     const float* q;
@@ -44,15 +48,25 @@ struct G11 {
     float* out;
     uint16_t* act;
     const int32_t* tree;
+    bool act_f16;
     int rows, n_kv, window, lb, n;   // lb: log2 of the shortest slice, n: slices a row has at most
+    bool even;                       // kEven slices from kEvenFrom on
 };
 
 // log2 of the keys a slice of a row at `pos` holds: at most 64 slices
 __device__ __forceinline__ int slice_log(const G11& a, int pos) {
     return a.window > 0 ? a.lb : max(a.lb, 32 - __clz(pos) - 6);
 }
+// the length of a deep row's kEven slices, from its own position alone; 0: the row keeps the grid of powers of two
+__device__ __forceinline__ int even_len(const G11& a, int pos) {
+    return a.even && a.window == 0 && pos >= kEvenFrom ? 32 * ((pos + 32 * kEven) / (32 * kEven)) : 0;
+}
 // slice place `c` of the row: its first and last key, or an empty range.  A window's slices go round the places.
 __device__ __forceinline__ void slice_of(const G11& a, int pos, int c, int& lo, int& hi) {
+    if (const int len = even_len(a, pos)) {
+        lo = c * len, hi = min(pos, lo + len - 1);
+        return;
+    }
     const int lg = slice_log(a, pos), first = a.window > 0 && pos - a.window + 1 > 0 ? pos - a.window + 1 : 0;
     const int s0 = first >> lg, s = a.window > 0 ? s0 + (c - s0 % a.n + a.n) % a.n : c;
     lo = max(first, s << lg), hi = (int) min((int64_t) pos, (((int64_t) s + 1) << lg) - 1);
@@ -146,7 +160,8 @@ __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
 #pragma unroll
         for (int u = 0; u < NX; ++u) {
             const int i = tid + u % (NX / 2) * kT, j = i >> 4, c = i & 15;
-            const int64_t cell = (int64_t) min(max(base + j, lo), hi) % a.kv.cap;
+            const int key = min(max(base + j, lo), hi);
+            const int64_t cell = a.window == 0 ? key : key % (int) a.kv.cap;   // a global layer has a cell a position
             nx[u] = u < NX / 2 ? channels<KF>(a.kv.k, a.kv.cs, cell, a.n_kv, h, c) : channels<KF>(a.kv.v, a.kv.vcs, cell, a.n_kv, h, c);
         }
     };
@@ -230,7 +245,7 @@ __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
                 asm volatile("" : "+v"(o[d]));
             }
         } else {
-            const uint32_t own = (0xffffu << max(0, rlo - tile * 16)) & (0xffffu >> max(0, tile * 16 + 15 - rhi));   // bit k: key k is the row's
+            const uint32_t own = __builtin_amdgcn_readfirstlane((0xffffu << max(0, rlo - tile * 16)) & (0xffffu >> max(0, tile * 16 + 15 - rhi)));   // bit k: key k is the row's
             uint32_t keep[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i)
@@ -239,8 +254,10 @@ __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
             for (int d = 0; d < KS; ++d) {
                 const uint4* p = reinterpret_cast<const uint4*>(Vt + (d * 16 + row16) * kVLd + slot * 16);
                 uint4 two[2] = {p[0], p[1]};
-                two[0].x &= keep[0], two[0].y &= keep[1], two[0].z &= keep[2], two[0].w &= keep[3];
-                two[1].x &= keep[4], two[1].y &= keep[5], two[1].z &= keep[6], two[1].w &= keep[7];
+                if (own != 0xffffu) {   // only a slice's first and last tile
+                    two[0].x &= keep[0], two[0].y &= keep[1], two[0].z &= keep[2], two[0].w &= keep[3];
+                    two[1].x &= keep[4], two[1].y &= keep[5], two[1].z &= keep[6], two[1].w &= keep[7];
+                }
                 v16h vf;
                 __builtin_memcpy(&vf, two, 32);
                 o[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf, o[d]);
@@ -278,7 +295,8 @@ __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
 #endif
 }
 
-// grid (rows * heads): a row's slices merged in the order of their keys, times sigmoid(gate), as the next product's bf16 rows
+// grid (rows * heads): a row's slices merged in the order of their keys, times sigmoid(gate), as the next product's bf16 or
+// (act_f16) FP16 rows
 template <int N>
 __global__ void __launch_bounds__(HD) attn_g11_merge_kernel(const G11 a) {
 #if defined(BASALT_HIP_GFX11)
@@ -286,7 +304,7 @@ __global__ void __launch_bounds__(HD) attn_g11_merge_kernel(const G11 a) {
     __shared__ float inv_l;
     const int H = a.n_kv * G, row = blockIdx.x / H, head = blockIdx.x % H, d = threadIdx.x;
     const int pos = a.pos[row], lg = slice_log(a, pos), first = a.window > 0 && pos - a.window + 1 > 0 ? pos - a.window + 1 : 0;
-    const int s0 = first >> lg, n = (pos >> lg) - s0 + 1;
+    const int len = even_len(a, pos), s0 = first >> lg, n = len ? pos / len + 1 : (pos >> lg) - s0 + 1;
     const size_t at = ((size_t) row * H + head) * a.n;
     const float* part = a.out + at * HD;
     const float2* ml = reinterpret_cast<const float2*>(a.out + (size_t) a.rows * H * a.n * HD) + at;
@@ -311,7 +329,10 @@ __global__ void __launch_bounds__(HD) attn_g11_merge_kernel(const G11 a) {
 #pragma unroll
     for (int c = 0; c < N; ++c)
         if (c < n) A += pv[c] * wt[c];
-    a.act[((size_t) row * H + head) * HD + d] = bk::bf16_from_f32(A * inv_l * (1.0f / (1.0f + expf(-gt))));
+    const float v = A * inv_l * (1.0f / (1.0f + expf(-gt)));
+    uint16_t* o = a.act + (((size_t) row * H + head) * HD + d);
+    if (a.act_f16) *reinterpret_cast<__half*>(o) = __float2half_rn(v);
+    else *o = bk::bf16_from_f32(v);
 #endif
 }
 
@@ -323,12 +344,15 @@ bool attn_g11(const Attn& d, int rows, cudaStream_t st) {
         return false;
     G11 a;
     a.q = d.q, a.pos = d.pos, a.gate = d.gate, a.ld_gate = d.ld_gate, a.kv = d.kv.c[0], a.out = d.scratch;
-    a.act = static_cast<uint16_t*>(d.act), a.tree = d.tree, a.rows = rows, a.n_kv = d.sh.n_kv, a.window = d.sh.window;
+    a.act = static_cast<uint16_t*>(d.act), a.tree = d.tree, a.act_f16 = d.act_f16, a.rows = rows, a.n_kv = d.sh.n_kv, a.window = d.sh.window;
     if (!a.kv.cs) a.kv.cs = kv_cell_bytes(d.kv_type, a.n_kv, HD);
     if (!a.kv.vcs) a.kv.vcs = kv_cell_bytes(d.kv_type, a.n_kv, HD);
     a.lb = 7;
     a.n = a.window > 0 ? (a.window >> a.lb) + 2 : (int) std::min<int64_t>(64, ((d.max_keys - 1) >> a.lb) + 1);
-    if (a.n > kMaxChunks) return false;
+    static const char* slices = std::getenv("BASALT_KRATER_EVEN_SLICES");
+    a.even = a.window == 0 && d.max_keys > kEvenFrom && !(slices && slices[0] == '0');
+    if (a.even) a.n = kEven;
+    if (a.n > kG11Slices) return false;
     const auto go = [&](auto rg) {
         constexpr int RG = decltype(rg)::value;
         const auto kernel = d.kv_type == KvType::F16  ? attn_g11_kernel<(int) KvType::F16, RG>
@@ -341,7 +365,8 @@ bool attn_g11(const Attn& d, int rows, cudaStream_t st) {
     // keys, 54 against 36 at 2,048)
     if (a.window == 0 && d.max_keys > 8192 && rows > 4) go(std::integral_constant<int, 8>{});
     else go(std::integral_constant<int, 4>{});
-    const auto merge = a.n <= 10 ? attn_g11_merge_kernel<10> : a.n <= 18 ? attn_g11_merge_kernel<18> : a.n <= 32 ? attn_g11_merge_kernel<32> : attn_g11_merge_kernel<64>;
+    const auto merge = a.n <= 10 ? attn_g11_merge_kernel<10> : a.n <= 18 ? attn_g11_merge_kernel<18> : a.n <= 32 ? attn_g11_merge_kernel<32>
+                       : a.n <= 64 ? attn_g11_merge_kernel<64> : attn_g11_merge_kernel<kEven>;
     bk::launch_pdl(merge, dim3((unsigned) (rows * d.sh.n_head)), dim3(HD), 0, st, a);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string("museglimmer attn_g11: ") + cudaGetErrorString(e));
     return true;

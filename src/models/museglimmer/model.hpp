@@ -47,6 +47,8 @@ struct LayerWeights {
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
+    /// Krater, with striped(): the powers of two on the decode window's FP16 inputs of qgkv, of gate and up, and of down
+    float f_attn = 0.f, f_ffn = 0.f, f_down = 0.f;
 };
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
@@ -74,6 +76,9 @@ public:
     const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
     const Mat& head() const { return head_; }                 ///< NVFP4 [vocab_rows][n_embd]
     const float* output_norm() const { return output_norm_; }
+    /// Krater (gfx11; BASALT_KRATER_STRIPS=0: off): every NVFP4 matrix but the embedding lies in strips of 16 rows
+    /// (window_gemm.hpp to_strips) and the window products take FP16 activations. One card, no STQ.
+    bool striped() const { return striped_; }
     KvType kv_type() const { return kv_; }
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
     KvType layer_kv_type(int l) const { return layer_kv(kv_, pack_.geo.swa[(size_t) l]); }
@@ -88,7 +93,7 @@ public:
     /// Each layer's projection bytes on the card (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
-    int window_rows() const { return museglimmer::window_rows(sessions()); }
+    int window_rows() const { return scratch_rows(sessions(), has_drafter()); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
     int card_of(int l) const { return cut_.card_of(l); }
@@ -116,6 +121,8 @@ private:
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
+    bool stripe(std::string& err);   // model.cpp: the matrices to strips once they are on the card
+    bool striped_ = false;
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget
     model::SplitSpec split_spec(const model::GpuCards& c) const override;

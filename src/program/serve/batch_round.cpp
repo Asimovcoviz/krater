@@ -183,6 +183,16 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             }
         }
     }
+    // Krater: a lone slot deep in a copy takes the session's wide window.  This is worthwhile only when token
+    // acceptance exceeds 95%.  The match restarts after every deviation, so 32 matched tokens mean about two full windows without one.
+    // This also applies under a grammar: refine_drafts checks all 31 drafts below, and slot_window_accept checks every emitted token
+    // (BASALT_KRATER_WIDE_GRAMMAR=0 turns it off).
+    static const bool wide_grammar = [] { const char* e = std::getenv("BASALT_KRATER_WIDE_GRAMMAR"); return !(e && e[0] == '0'); }();
+    if (const int wide = lone_round && w.from_sfx && w.T == s.max_copy_window() ? s.wide_copy_window() : 0;
+        wide > w.T && wide <= (int) std::size(sl.sbuf) && w.match >= 32 && bpolicy->lookup_rate(w.match) >= 0.97 && !drawn &&
+        (wide_grammar || !(sl.guard != nullptr && sl.guard->on())) && wide <= std::min<int64_t>({(int64_t) limit, slot_context(b) - sl.p, sl.max_new - sl.produced}) &&
+        (own_limit <= 0 || wide <= own_limit) && sl.sfx->propose(wide - 1, sl.sbuf) == wide - 1)
+        w.T = wide;
     int T = w.T;
     std::copy(sl.dprob, sl.dprob + std::min(T - 1, sl.n_dr), w.chance);
     w.win.assign((size_t) std::max(T, most), 0);
@@ -223,6 +233,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             grammar_added = gr.added;
             if (!w.from_sfx) w.n_neural = gr.kept;
         }
+        // Krater: a wide window the grammar cut short goes back to the common copy window: sizes in between cost nearly as much as 32
+        if (n_in + 1 > s.max_copy_window() && T < n_in + 1 && T > s.max_copy_window()) T = w.T = s.max_copy_window();
     }
     w.win.resize((size_t) T);
     w.out.assign((size_t) T, -1);
@@ -554,7 +566,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         if (w.solo) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
-                if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
+                if (w.from_sfx) bpolicy->observe(true, T, a, w.match, T > s.max_copy_window() ? 0.0 : ms);   // (a wide window's time would stand in for sizes never measured)
                 else bpolicy->observe_window(w.chance, T, a, ms);
             } else {
                 bpolicy->observe_cost(T, ms);

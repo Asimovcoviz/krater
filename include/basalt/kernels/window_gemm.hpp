@@ -39,6 +39,22 @@ void pack(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* strea
 /// rows too (bitwise rms_norm_rows; the BF16 overload reads BF16 rows, a BF16 residual, widened).
 void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream);
 void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream);
+
+// Krater (gfx11): NVFP4 matrices in strips of 16 rows and FP16 activations (Call::striped, Call::act_f16).  A strip holds, for
+// every 64 values of K, 2 x [16 rows][16 bytes] of codes, then [16 rows][4 bytes] of scales: the planes' bits, moved; the
+// matrix keeps its size.  A window's 16-row tile reads it front to back.
+/// The card and the settings (BASALT_KRATER_WG) take striped calls.
+bool strips_here();
+/// `rows` rows of planes (nvfp4_planes.hpp; a multiple of 128, from a multiple of 128 on) into strips: their first codes and
+/// scales, and their first strip's place, apart from both.
+void to_strips(const void* codes, const void* scales, int64_t rows, int64_t K, void* strips, void* stream);
+/// nvfp4p::to_bf16 of a matrix in strips: the same bits.
+void strips_to_bf16(const void* strips, int64_t rows, int64_t K, uint16_t* out, void* stream);
+/// norm_pack with FP16 rows of value * f (a power of two; sqrt(K) max|w| f must stay below 65504: nothing is clamped).
+void norm_pack_f16(const float* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, float f, void* stream);
+/// pack with FP16 rows of value * f_t, f_t the power of two that brings row t's largest value to 2^14 .. 2^15: no row can
+/// overflow.  row_inv[t] = 1 / f_t (device, for Call::row_inv).
+void pack_f16(const float* x, int64_t ld_x, int64_t K, int T, void* act, float* row_inv, void* stream);
 /// The device scratch for split-K sums (not FP8), sized with workspace_need over every call a model makes.
 struct Workspace {
     float* partial = nullptr;    // [slices][16][rows] of the product in flight
@@ -77,6 +93,11 @@ struct Call {
     int n = 1;
     Epilogue epi = Epilogue::Store;
     void* act_out = nullptr;   // SwiGLU: h also as bf16 rows for the next product ([16][rows], act_bytes(rows)); m[0].y may be null
+    // Krater (gfx11, NVFP4), only on request and only together: the matrices in strips (to_strips), `act` FP16 rows
+    bool striped = false, act_f16 = false;
+    float act_inv = 1.0f;             // act holds value / act_inv (a power of two)
+    const float* row_inv = nullptr;   // and row t's own factor on top (pack_f16), or null
+    float out_f = 0.0f;               // > 0: act_out as FP16 of h * out_f, saturated (0: bf16)
 };
 
 /// The device whose SM count plans every call (its K slices, so its rounding); -1 (the default): the current one.  A card

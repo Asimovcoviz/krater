@@ -70,7 +70,8 @@ __device__ __forceinline__ v16h row16(const uint4* row, int ks, int r) {   // ro
 #endif
 
 // GLU: `w` the gate, `w2` the up matrix, dst FP16 of silu(g) * u * out_f; else dst FP32.  bx tokens, by weight rows.
-template <bool GLU>
+// ST: the matrices in strips of 16 rows (window_gemm.hpp to_strips; ws, ws2 unused): a step reads 8 runs of 576 bytes.
+template <bool GLU, bool ST>
 __global__ void __launch_bounds__(kThreads) prompt_g11_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,
                                                              const float* __restrict__ sg, const uint8_t* __restrict__ w2,
                                                              const uint8_t* __restrict__ ws2, const float* __restrict__ su,
@@ -91,11 +92,18 @@ __global__ void __launch_bounds__(kThreads) prompt_g11_kernel(const uint8_t* __r
     // the rows' addresses: rows past the end read a real row and are not written
     const int ta = min(t0 + la, tokens - 1), tb = min(t0 + lb, tokens - 1);
     const uint16_t *pa = act + (int64_t) ta * K + 16 * sub, *pb = act + (int64_t) tb * K + 16 * sub;
-    const auto of_codes = [&](int64_t r) { return r * (K / 2) + 8 * sub; };
-    const auto of_scale = [&](int64_t r) { return (r >> 7) * (K / 64) * 512 + (r & 31) * 16 + ((r & 127) >> 5) * 4 + sub; };
+    constexpr int kCodeStep = ST ? 576 : 32, kScaleStep = ST ? 576 : 512;   // bytes from a step's codes and scales to the next's
+    const auto of_codes = [&](int64_t r) {
+        if constexpr (ST) return (r >> 4) * (K / 64) * 576 + (r & 15) * 16 + (sub >> 1) * 256 + (sub & 1) * 8;
+        else return r * (K / 2) + 8 * sub;
+    };
+    const auto of_scale = [&](int64_t r) {
+        if constexpr (ST) return (r >> 4) * (K / 64) * 576 + 512 + (r & 15) * 4 + sub;
+        else return (r >> 7) * (K / 64) * 512 + (r & 31) * 16 + ((r & 127) >> 5) * 4 + sub;
+    };
     const int64_t ra = r0 + la, rb = GLU ? ra : r0 + lb;
-    const uint8_t *ca = w + of_codes(ra), *ka = ws + of_scale(ra);
-    const uint8_t *cb = (GLU ? w2 : w) + of_codes(rb), *kb = (GLU ? ws2 : ws) + of_scale(rb);
+    const uint8_t *ca = w + of_codes(ra), *ka = (ST ? w : ws) + of_scale(ra);
+    const uint8_t *cb = (GLU ? w2 : w) + of_codes(rb), *kb = (ST ? GLU ? w2 : w : GLU ? ws2 : ws) + of_scale(rb);
 
     v8f acc[2][4];
 #pragma unroll
@@ -108,8 +116,8 @@ __global__ void __launch_bounds__(kThreads) prompt_g11_kernel(const uint8_t* __r
     const auto load = [&](int k) {
         const uint4 *a = reinterpret_cast<const uint4*>(pa + 64 * k), *b = reinterpret_cast<const uint4*>(pb + 64 * k);
         xa0 = a[0], xa1 = a[1], xb0 = b[0], xb1 = b[1];
-        qa = *reinterpret_cast<const uint2*>(ca + 32 * k), qb = *reinterpret_cast<const uint2*>(cb + 32 * k);
-        za = ka[512 * k], zb = kb[512 * k];
+        qa = *reinterpret_cast<const uint2*>(ca + kCodeStep * k), qb = *reinterpret_cast<const uint2*>(cb + kCodeStep * k);
+        za = ka[kScaleStep * k], zb = kb[kScaleStep * k];
     };
     const int nk = (int) (K / 64);
     load(0);
@@ -211,30 +219,39 @@ bool prompt_g11_here() {
 }
 
 void prompt_g11_product(const void* w, const float* scale, int64_t rows, int64_t K, const uint16_t* act, float f, int tokens, float* dst,
-                        int64_t ld, void* stream) {
+                        int64_t ld, void* stream, bool striped) {
 #if defined(BASALT_BACKEND_HIP)
     const auto* c = static_cast<const uint8_t*>(w);
-    prompt_g11_kernel<false><<<dim3((unsigned) ((tokens + 127) / 128), (unsigned) (rows / 128)), kThreads, 0, (cudaStream_t) stream>>>(
+    const dim3 grid((unsigned) ((tokens + 127) / 128), (unsigned) (rows / 128));
+    if (striped) prompt_g11_kernel<false, true><<<grid, kThreads, 0, (cudaStream_t) stream>>>(
+        c, nullptr, scale, nullptr, nullptr, nullptr, rows, K, act, 1.0f / f, tokens, dst, ld, 1.0f, kGroup);
+    else prompt_g11_kernel<false, false><<<grid, kThreads, 0, (cudaStream_t) stream>>>(
         c, c + kernels::nvfp4p::scale_offset(rows, K), scale, nullptr, nullptr, nullptr, rows, K, act, 1.0f / f, tokens, dst, ld, 1.0f, kGroup);
     check("product");
 #endif
 }
 void prompt_g11_rows(const void* w, const float* scale, int64_t all_rows, int64_t r0, int64_t rows, int64_t K, const uint16_t* act, float f,
-                     int tokens, float* dst, int64_t ld, void* stream) {
+                     int tokens, float* dst, int64_t ld, void* stream, bool striped) {
 #if defined(BASALT_BACKEND_HIP)
     const auto* c = static_cast<const uint8_t*>(w);
-    prompt_g11_kernel<false><<<dim3((unsigned) ((tokens + 127) / 128), (unsigned) (rows / 128)), kThreads, 0, (cudaStream_t) stream>>>(
+    const dim3 grid((unsigned) ((tokens + 127) / 128), (unsigned) (rows / 128));
+    if (striped) prompt_g11_kernel<false, true><<<grid, kThreads, 0, (cudaStream_t) stream>>>(
+        c + r0 / 16 * (K / 64) * 576, nullptr, scale, nullptr, nullptr, nullptr, rows, K, act, 1.0f / f, tokens, dst + r0, ld, 1.0f, kGroup);
+    else prompt_g11_kernel<false, false><<<grid, kThreads, 0, (cudaStream_t) stream>>>(
         c + r0 * (K / 2), c + kernels::nvfp4p::scale_offset(all_rows, K) + r0 / 128 * (K / 64) * 512, scale, nullptr, nullptr, nullptr, rows, K,
         act, 1.0f / f, tokens, dst + r0, ld, 1.0f, kGroup);
     check("rows");
 #endif
 }
 void prompt_g11_swiglu(const void* gate, const void* up, const float* sg, const float* su, int64_t rows, int64_t K, const uint16_t* act,
-                       float f, int tokens, uint16_t* dst, float out_f, void* stream) {
+                       float f, int tokens, uint16_t* dst, float out_f, void* stream, bool striped) {
 #if defined(BASALT_BACKEND_HIP)
     const auto *g = static_cast<const uint8_t*>(gate), *u = static_cast<const uint8_t*>(up);
     const size_t at = kernels::nvfp4p::scale_offset(rows, K);
-    prompt_g11_kernel<true><<<dim3((unsigned) ((tokens + 127) / 128), (unsigned) (rows / 64)), kThreads, 0, (cudaStream_t) stream>>>(
+    const dim3 grid((unsigned) ((tokens + 127) / 128), (unsigned) (rows / 64));
+    if (striped) prompt_g11_kernel<true, true><<<grid, kThreads, 0, (cudaStream_t) stream>>>(
+        g, nullptr, sg, u, nullptr, su, rows, K, act, 1.0f / f, tokens, dst, rows, out_f, 2 * kGroup);
+    else prompt_g11_kernel<true, false><<<grid, kThreads, 0, (cudaStream_t) stream>>>(
         g, g + at, sg, u, u + at, su, rows, K, act, 1.0f / f, tokens, dst, rows, out_f, 2 * kGroup);
     check("swiglu");
 #endif

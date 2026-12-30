@@ -63,6 +63,7 @@ struct Shared {
     float *qg = nullptr, *qp = nullptr;                                  // [R][qgkv rows], [R][n_head hd]
     void* act = nullptr;                                                 // wgemm activations
     void* act_h = nullptr;                                               // the SwiGLU's bf16 rows for the down product
+    float* row_inv = nullptr;                                            // [R] Krater: the head rows' own factors (wgemm::pack_f16)
     wg::Workspace ws;                                                    // the products' split-K sums
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float* attn_scr = nullptr;
@@ -151,6 +152,11 @@ public:
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
+    /// Krater: long matches of copied text go in windows of kCopyRows, one forward (BASALT_KRATER_COPY32=0: off). 32 columns cost
+    /// the products little more than 16 only where the matrix lies in strips.
+    int wide_copy_window() const override {
+        return m_.has_drafter() && m_.striped() && alone() && max_window() == kRows && x_->R >= kCopyRows && own_rows() >= kCopyRows ? kCopyRows : 0;
+    }
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
@@ -199,7 +205,9 @@ private:
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
-    void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
+    // `f`, `row_inv`: with the model's striped(), the FP16 rows' factors (wgemm::Call::act_inv is 1 / f)
+    void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st, float f = 1.0f,
+                 const float* row_inv = nullptr);
     void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st

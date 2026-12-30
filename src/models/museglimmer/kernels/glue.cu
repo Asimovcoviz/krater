@@ -6,6 +6,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -137,7 +138,7 @@ __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ 
 __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __restrict__ x, const float* __restrict__ y,
                                                                       const float* __restrict__ w, float eps,
                                                                       const float* __restrict__ w_next, float eps_next,
-                                                                      uint16_t* __restrict__ act, int width) {
+                                                                      uint16_t* __restrict__ act, int width, float f) {
     __shared__ float part[kPackThreads / 32];
     __shared__ float total;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -199,7 +200,11 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __re
     uint16_t* o = act + (size_t) r * width;
 #pragma unroll
     for (int j = 0; j < kPackHeld; ++j)
-        if (j < n) o[tid + j * kPackThreads] = __bfloat16_as_ushort(__float2bfloat16_rn(xv[j] * in * nv[j]));
+        if (j < n) {
+            const float v = xv[j] * in * nv[j];
+            if (f > 0.f) *reinterpret_cast<__half*>(o + tid + j * kPackThreads) = __float2half_rn(v * f);
+            else o[tid + j * kPackThreads] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+        }
 }
 
 __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int width) {
@@ -241,7 +246,8 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
     for (int j = 0; j < kEndHeld; ++j)
         if (j < n) {
             const float v = xv[j] * in * nw[j];
-            if (f.act) static_cast<uint16_t*>(f.act)[(size_t) r * width + tid + j * kEndThreads] = bk::bf16_from_f32(v);
+            if (f.act && f.act_f > 0.f) static_cast<__half*>(f.act)[(size_t) r * width + tid + j * kEndThreads] = __float2half_rn(v * f.act_f);
+            else if (f.act) static_cast<uint16_t*>(f.act)[(size_t) r * width + tid + j * kEndThreads] = bk::bf16_from_f32(v);
             if (f.xn) f.xn[(size_t) r * width + tid + j * kEndThreads] = v;
         }
 }
@@ -283,11 +289,11 @@ void add_norm(float* x, const float* y, const float* w, float eps, int rows, int
 }
 
 void add_norm_pack(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next, void* act, int rows,
-                   int width, void* stream) {
+                   int width, void* stream, float f) {
     if (rows <= 0) return;
     if (width > kPackHeld * kPackThreads) throw std::invalid_argument("museglimmer add_norm_pack: a row wider than 8192");
     bk::launch_pdl(add_norm_pack_kernel, dim3((unsigned) rows), dim3(kPackThreads), 0, (cudaStream_t) stream, x, y, w, eps, w_next,
-                   eps_next, static_cast<uint16_t*>(act), width);
+                   eps_next, static_cast<uint16_t*>(act), width, f);
     check("add_norm_pack");
 }
 

@@ -1646,7 +1646,7 @@ private:
         if (rt_.session().trim_kv(n + 4096) > 0) rt_.kv_ceiling_note();
         // a pooled session's cells past this request's prompt and first window go back to the pool, and the experts
         // take the room they leave
-        rt_.session().kv_trim(std::min<int64_t>(n + rt_.session().max_copy_window(), runtime_.o.max_context));
+        rt_.session().kv_trim(std::min<int64_t>(n + std::max(rt_.session().max_copy_window(), rt_.session().wide_copy_window()), runtime_.o.max_context));
         rt_.session().kv_room_take();
         return true;
     }
@@ -1818,7 +1818,7 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basa
 bool SessionRuntime::swap_in(int b) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
-    const int64_t want = std::min<int64_t>(sl.p + s.max_copy_window(), o.max_context);
+    const int64_t want = std::min<int64_t>(sl.p + std::max(s.max_copy_window(), s.wide_copy_window()), o.max_context);
     // idle conversations leave VRAM for it first (pool_back), as for any running slot
     if (pool_back(b, want, true).status == basalt::model::Status::Refused) return false;
     basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
@@ -1895,7 +1895,7 @@ bool SessionRuntime::next_batch_window() {
             pool_ready_[(size_t) b] = 0;
             continue;
         }
-        const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_copy_window(), o.max_context);
+        const int64_t want = std::min<int64_t>(sl.p + std::max(sessions_[(size_t) b]->max_copy_window(), sessions_[(size_t) b]->wide_copy_window()), o.max_context);
         basalt::model::Result r = pool_back(b, want, true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
         for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {

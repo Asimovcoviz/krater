@@ -261,7 +261,8 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
-    bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
+    if (m_->striped()) wg::strips_to_bf16(w.w, w.rows, w.K, wb_, st);
+    else bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
     const uint16_t* wb = wb_;
     if (!main_bits_ && ld == w.rows && bk::bf16_mx_product(wb, w.rows, w.K, (const uint16_t*) act, nullptr, rows, y, ld, st)) {
         bk::scale_values(y, w.scale, (int64_t) rows * ld, st);
@@ -308,7 +309,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         // the prompt path's last layer gives nothing but its keys and values: no logits, no tap after it
         const bool last = mx_ && l + 1 == g.n_layers && kTapLayers[kTaps - 1] < l;
         if (mx_) prompt_g11_rows(w.qgkv.w, w.qgkv.scale, QG, last ? 2 * qd : 0, last ? 2 * kd : QG, E, reinterpret_cast<const uint16_t*>(tmp_),
-                                 f_attn_[(size_t) l], rows, qg_, QG, st);
+                                 f_attn_[(size_t) l], rows, qg_, QG, st, m.striped());
         else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
         else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         stage_time("L qgkv", st);
@@ -332,7 +333,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         stage_time(tiled ? s.window > 0 ? "L attn window g11" : "L attn global g11" : s.window > 0 ? "L attn window old" : "L attn global old", st);
         if (mx_) {   // qp_ (the queries) is spent
             prompt_g11_f16(att_, nullptr, 0.f, rows, (int) qd, 1.f, reinterpret_cast<uint16_t*>(qp_), st);
-            prompt_g11_product(w.o.w, w.o.scale, E, qd, reinterpret_cast<const uint16_t*>(qp_), 1.f, rows, tmp_, E, st);
+            prompt_g11_product(w.o.w, w.o.scale, E, qd, reinterpret_cast<const uint16_t*>(qp_), 1.f, rows, tmp_, E, st, m.striped());
         } else if (w.stq_o.blob) {
             stq_prompt_gemm(dense_of(w.stq_o), att_, false, tmp_, E, rows, stq_, st);
         } else {
@@ -346,9 +347,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             const float fi = f_ffn_[(size_t) l], fd = f_down_[(size_t) l];
             prompt_g11_f16(x_, w.ffn_norm, g.rms_eps, rows, E, fi, in, st);
             stage_time("L norms", st);
-            prompt_g11_swiglu(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, in, fi, rows, mid, fd, st);
+            prompt_g11_swiglu(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, in, fi, rows, mid, fd, st, m.striped());
             stage_time("L gate+up", st);
-            prompt_g11_product(w.down.w, w.down.scale, E, F, mid, fd, rows, mlp_, E, st);
+            prompt_g11_product(w.down.w, w.down.scale, E, F, mid, fd, rows, mlp_, E, st, m.striped());
             stage_time("L down", st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,

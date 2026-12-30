@@ -1,6 +1,7 @@
 // src/models/museglimmer/session_decode.cpp - a Muse Glimmer session's decode windows (its own and a batch's) and the sampling
 // calls on a window's rows.
 #include "models/museglimmer/session_internal.hpp"
+#include "models/museglimmer/stage_clock.hpp"
 
 #include "basalt/core/krater_time.hpp"
 
@@ -15,13 +16,15 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (ds_) ds_->penalties = r.history_len > 0;
     std::string err;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
-        const int n = std::min(kRows, r.n_tokens - t0);
+    const int step = std::max(kRows, std::min(x_->R, own_rows()));   // a wide window of copied text is one forward
+    for (int t0 = 0; t0 < r.n_tokens; t0 += step) {
+        const int n = std::min(step, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
         if (!forward(r.tokens + t0, n, r.pos + t0, head, err)) return {model::Status::Error, "museglimmer: " + err};
         draft_commit(x_->draft.dacc, n, r.pos + t0, stream_);
+        stage_time("o commit", stream_);
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
         if (!want) continue;
@@ -120,7 +123,9 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
             }
     }
     head_rows_ = L;
+    stage_time("n tree reorder", stream_);
     draft_commit(x_->draft.dacc, L, r.pos, stream_);
+    stage_time("o commit", stream_);
     std::copy(out, out + L, r.row_tokens);
     *r.tree_accepted = L - 1;
     if (r.next_token) *r.next_token = out[L - 1];
@@ -190,7 +195,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
     int32_t t = 0;
-    if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e))
+    if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_ + 2 * kCopyRows, &t, e))
         return {model::Status::Error, "museglimmer: " + e};
     token = t;
     return {};
@@ -199,7 +204,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "museglimmer: the session keeps the last window's logits only"};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
-    if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_ + 16, out) != core::HeadDraws::Logprobs::ok)
+    if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_ + kCopyRows, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "museglimmer: the log probabilities failed"};
     return {};
 }

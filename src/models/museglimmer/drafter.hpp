@@ -48,6 +48,7 @@ struct DraftWeights {
     const uint16_t *pred = nullptr, *succ = nullptr;      ///< BF16 [vocab][rank]
     std::vector<DraftLayer> layers;
     uint64_t bytes = 0;
+    float f_hidden = 0.f, f_norm = 0.f;                   ///< Krater, with the model's striped(): the FP16 rows' factors after the two norms
 };
 
 /// A ring's cells: the window and a block past it (a block's own cells never cover a position the window still reads).
@@ -68,6 +69,7 @@ struct DraftScratch {
     float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bh = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
     float *bqo = nullptr, *battn = nullptr, *bao = nullptr, *tmp = nullptr, *h = nullptr;
     void *act = nullptr, *act_h = nullptr;   ///< bf16 rows of the products' inputs [kRows][max(E, qd, ff)]
+    float* row_inv = nullptr;                ///< [R] Krater: FP16 rows' own factors (wgemm::pack_f16)
     float* hraw = nullptr;                   ///< the head's rows [kRows][vocab rows]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
@@ -134,21 +136,34 @@ struct DraftOps {
     float* xn;                  // the normed fp32 rows (the convolutions read them)
     const kernels::wgemm::Workspace& ws;
     cudaStream_t s;
+    // Krater: with row_inv (the model's striped()) the NVFP4 products take FP16 rows, each with its own factor (the context's,
+    // kv(): ctx_f for all); the convolutions' BF16 products keep bf16 rows
+    float* row_inv = nullptr;
+    float ctx_f = 1.0f;
 
+    kernels::wgemm::Call nvfp4(int64_t K) const {
+        kernels::wgemm::Call c;
+        c.fmt = kernels::wgemm::Format::Nvfp4;
+        c.K = K;
+        if (row_inv) c.striped = c.act_f16 = true, c.row_inv = row_inv;
+        return c;
+    }
     spec::dflash2::LayerVecs layer(int l) const {
         const DraftLayer& L = w.layers[(size_t) l];
         return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
     }
     int ff() const { return w.g.n_ff; }
-    const void* norm(spec::dflash2::Kind, int, const float* x, const float* nw, int R) {
+    const void* norm(spec::dflash2::Kind k, int, const float* x, const float* nw, int R) {
         stage_time("D attn+conv", s);
         kernels::wgemm::norm_pack(x, nw, w.g.eps, g.n_embd, R, abuf, xn, s);
+        if (row_inv && k != spec::dflash2::Kind::ConvA && k != spec::dflash2::Kind::ConvF) kernels::wgemm::pack_f16(xn, g.n_embd, g.n_embd, R, abuf, row_inv, s);
         stage_time("D norms", s);
         return abuf;
     }
-    const void* act_of(const float* x, int cols, int R) {
+    const void* act_of(const float* x, int cols, int R) {   // (block_layers readies rows here for NVFP4 products only)
         stage_time("D attn+conv", s);
-        kernels::wgemm::pack(x, cols, cols, R, abuf, s);
+        if (row_inv) kernels::wgemm::pack_f16(x, cols, cols, R, abuf, row_inv, s);
+        else kernels::wgemm::pack(x, cols, cols, R, abuf, s);
         stage_time("D pack", s);
         return abuf;
     }
@@ -168,17 +183,14 @@ struct DraftOps {
             c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
         } else {
             const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
-            c.fmt = kernels::wgemm::Format::Nvfp4;
-            c.K = m.K;
+            c = nvfp4(m.K);
             c.m[0] = mat(m, y, m.rows);
         }
         run(c, a, R);
     }
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
-        kernels::wgemm::Call c;
-        c.fmt = kernels::wgemm::Format::Nvfp4;
-        c.K = g.n_embd;
+        kernels::wgemm::Call c = nvfp4(g.n_embd);
         c.m[0] = mat(L.q, q, L.q.rows);
         c.m[1] = mat(L.k, k, L.k.rows);
         c.m[2] = mat(L.v, v, L.v.rows);
@@ -187,9 +199,7 @@ struct DraftOps {
     }
     void swiglu(int l, const float*, const void* a, float* h, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
-        kernels::wgemm::Call c;
-        c.fmt = kernels::wgemm::Format::Nvfp4;
-        c.K = g.n_embd;
+        kernels::wgemm::Call c = nvfp4(g.n_embd);
         c.m[0] = mat(L.gate, h, L.gate.rows);
         c.m[1] = mat(L.up, nullptr, L.up.rows);
         c.n = 2;
@@ -198,9 +208,8 @@ struct DraftOps {
     }
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
-        kernels::wgemm::Call c;
-        c.fmt = kernels::wgemm::Format::Nvfp4;
-        c.K = g.n_embd;
+        kernels::wgemm::Call c = nvfp4(g.n_embd);
+        c.row_inv = nullptr, c.act_inv = 1.0f / ctx_f;
         c.m[0] = mat(L.k, k, L.k.rows);
         c.m[1] = mat(L.v, v, L.v.rows);
         c.n = 2;
@@ -237,6 +246,7 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, A&& a) {
     s.battn = f((int64_t) kernels::gqa_decode_scratch_floats(s.att_cells, (int) B, d.n_head, d.hd));
     s.act = a((size_t) B * std::max<int64_t>({E, qd, d.n_ff}) * 2);
     s.act_h = a((size_t) B * d.n_ff * 2);
+    s.row_inv = f(B);
     s.hraw = f(B * g.vocab_rows());
     s.sel = f(B * d.rank);
     s.lp = f(kRows * kernels::kLogprobStride);
