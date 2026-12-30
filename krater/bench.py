@@ -35,7 +35,9 @@ def ask(a, text: str, tokens: int, thinking: bool) -> dict:
     name = a.model.lower()
     body = {"model": a.model, "messages": [{"role": "user", "content": text}], "max_tokens": tokens, "stream": True,
             "stream_options": {"include_usage": True}}
-    if "glimmer" in name:
+    if "glimmer-official" in name:
+        body.update(temperature=1.0, top_p=0.95, top_k=64)
+    elif "glimmer" in name:
         body.update(temperature=0.6, top_p=0.95, top_k=40)
     elif "mistral" in name:   # always thinks; its template has no switch
         body.update(temperature=1.0, top_p=0.95)

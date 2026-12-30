@@ -7,7 +7,7 @@ Krater is a fork of Caldera (AMD port of Basalt) optimized for the RX 7900 XTX (
 Follow [krater/SETUP.md](krater/SETUP.md) step by step. In short:
 
 1. **Check the PC first:** GPU is an RX 7900 XTX, Windows 11, 64-bit Python 3.12+, Git, Visual Studio 2022 Build Tools with C++, free disk space (15 GB, plus 70 GB for Qwen4, 60 GB for Mistral, 20 GB for Glimmer, 95 GB for `qwen4-uncensored`), RAM (64 GB for Mistral). Tell the user what is missing, and ask before you install system-wide tools.
-2. **Ask which models** they want. `qwen4` is the default. `glimmer` and `qwen4-uncensored` are uncensored versions, and Mistral has its own license: say so.
+2. **Ask which models** they want. `qwen4` is the default. `glimmer-official` is Meta's Muse Glimmer; `glimmer` and `qwen4-uncensored` are uncensored versions, and Mistral has its own license: say so.
 3. `powershell -ExecutionPolicy Bypass -File krater\install.ps1` (downloads several GB, then compiles for some minutes: run it in the background with a generous timeout).
 4. `.venv\Scripts\python.exe krater\models.py qwen4` (tens of GB: background as well).
 5. `powershell -ExecutionPolicy Bypass -File krater\start.ps1` keeps running: start it in the background or in a window of its own.

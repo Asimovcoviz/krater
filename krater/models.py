@@ -1,6 +1,6 @@
 """Download the models Krater was tuned on, build its drafters, check every file and write krater/config.json.
 
-    .venv\\Scripts\\python.exe krater\\models.py qwen4 [mistral] [glimmer] [qwen4-uncensored]
+    .venv\\Scripts\\python.exe krater\\models.py qwen4 [mistral] [glimmer-official] [glimmer] [qwen4-uncensored]
         [--models DIR]      where the model files go (default: models\\ in this repository)
         [--port 8085]       port written to the config
         [--no-hash]         skip the SHA-256 checks of files that are already there
@@ -26,6 +26,10 @@ PACKS = {
     "mistral": ("jesdga/Mistral-5-Nano-Basalt", "3a5683425369909fd2b9cb48fb8793567c6e156b",
                 "Mistral-5-Nano-Preview-MXFP4.basalt", 59214119810,
                 "a4112e8130f4ac34979a4e3b41ef93327786e5cb85a8ccc64d8a25a653fcc200"),
+    "glimmer-official": ("jesdga/Muse-Glimmer-1.5-Basalt", "cc9927ff66a17699b784c3840ca2537e61a841d3",
+                         "Muse-Glimmer-1.5-30B-NVFP4.basalt", 19307681408,
+                         "81e22de281e86879333edc91f5a0b1c9e0bbd98c58f9a6da013921260cab385e"),
+    # the uncensored version keeps the plain name, so that existing setups find their file and presets again
     "glimmer": ("L3Digital/Muse-Glimmer-1.5-30B-Heretic-NVFP4-Basalt", "7a76cb63845bf6b93fea1a45476dec3cf44d18c1",
                 "Muse-Glimmer-1.5-30B-Heretic-NVFP4.basalt", 19307681320,
                 "701c8a5589af114b01a430cfc47d290a4d06b0a90427db566b431a96e5f5b9af"),
@@ -54,10 +58,13 @@ COMMON = {"gpu": "0", "vision": "dynamic", "idle-unload": 600, "fit-max-tokens":
           "conversation-cache-disk-mib": 6144}
 K128, K256 = {"max-context": 131072}, {"max-context": 262144}
 GLIMMER = {"temperature": 0.6, "top-p": 0.95, "top-k": 40}
+GLIMMER_OFFICIAL = {"temperature": 1.0, "top-p": 0.95, "top-k": 64}
 PRESETS = {   # what is served from which file; "-busy" leaves more VRAM to a desktop with other programs on the card
     "qwen4": {"qwen4-128k": {"kv": "int8", **K128}, "qwen4-256k": {"kv": "nvfp4", **K256},
               "qwen4-128k-busy": {"kv": "int8", **K128, "vram-reserve-mib": 1500}},
     "mistral": {"mistral5-nano-128k": {**K128, "stall-seconds": 300}, "mistral5-nano-256k": {**K256, "stall-seconds": 300}},
+    "glimmer-official": {"glimmer-official-128k": {**K128, **GLIMMER_OFFICIAL},
+                         "glimmer-official-256k": {**K256, **GLIMMER_OFFICIAL}},
     "glimmer": {"glimmer-128k": {**K128, **GLIMMER}, "glimmer-256k": {**K256, **GLIMMER}},
     "qwen4-uncensored": {"qwen4-uncensored-128k": {"kv": "int8", **K128}, "qwen4-uncensored-256k": {"kv": "nvfp4", **K256}},
 }
