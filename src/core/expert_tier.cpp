@@ -1097,7 +1097,14 @@ const uint8_t* ExpertTier::blob_of(int layer, int e) const {
 const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
     const int64_t nb = base_slots();
     if (slot < nb) return cache_.device_slot(phys_.empty() ? slot : phys_[(size_t) slot]);
-    return ext_.device_slot((int32_t) (slot - nb));
+    int64_t s = slot - nb;
+    if (s < ext_.slots() || more_.empty()) return ext_.device_slot((int32_t) s);
+    s -= ext_.slots();
+    for (const auto& m : more_) {
+        if (s < m->slots()) return m->device_slot((int32_t) s);
+        s -= m->slots();
+    }
+    return nullptr;
 }
 
 void ExpertTier::apply(const Pending& p) {
@@ -1260,7 +1267,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
 std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
-    std::vector<CardSlots> out{{dev, slots(), (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes())}};
+    std::vector<CardSlots> out{{dev, slots(), (uint64_t) (cache_.mapped_bytes() + ext_bytes())}};
     for (const auto& p : peers_)
         if (p) out.push_back({p->device(), p->cache().slots(), (uint64_t) p->cache().mapped_bytes()});
     return out;
@@ -1320,11 +1327,11 @@ bool ExpertTier::places_moved(Places& seen, std::vector<int32_t>& which) const {
     const int64_t live[2] = {cache_.slots(), ext_.slots()}, base = base_slots(), file = homes_.file;
     const bool same = peers_.empty() && seen.res.size() == res_.size() && seen.ram.size() == ram_idx_.size() && res_.size() == ram_idx_.size() &&
                       seen.phys == phys_ && seen.at[0] == at[0] && seen.at[1] == at[1] && seen.live[0] == live[0] &&
-                      seen.live[1] == live[1] && seen.base == base && seen.file == file;
+                      seen.live[1] == live[1] && seen.gen == ext_gen_ && seen.base == base && seen.file == file;
     if (!same) {
         seen.res = res_, seen.ram = ram_idx_, seen.phys = phys_;
         for (int i = 0; i < 2; ++i) seen.at[i] = at[i], seen.live[i] = live[i];
-        seen.base = base, seen.file = file;
+        seen.gen = ext_gen_, seen.base = base, seen.file = file;
         return false;
     }
     constexpr size_t kRun = 64;
@@ -2010,7 +2017,8 @@ void ExpertTier::shrink() {
     uint8_t* base = nullptr;
     size_t bytes = 0;
     if (!ext_out_ && !borrow_ext(base, bytes)) return;
-    ext_.close();
+    close_ext();
+    more_n_.clear();   // a picture or a cache takes room now: searched again
     ext_out_ = false;
 }
 
@@ -2025,6 +2033,7 @@ bool ExpertTier::borrow_ext(uint8_t*& base, size_t& bytes) {
     }
     owner_.resize((size_t) nb);
     busy_.resize((size_t) nb);
+    close_more();
     base = const_cast<uint8_t*>(ext_.device_slot(0));
     bytes = (size_t) ext_.bytes();
     ext_per_layer_ = 0;
@@ -2075,12 +2084,14 @@ uint64_t ExpertTier::fill_idle(uint64_t leave) {
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return 0;
     ext_n_ = core::policy::grow_slots(free_b, leave, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
+    ext_want_ = ext_n_, ext_leave_ = leave;
+    if (s_.first_block_copies > 0) ext_n_ = std::min<int64_t>(ext_n_, std::max(1, s_.first_block_copies / n_layers_));
     // The driver puts a block it has no room for into host memory without a word (lies_on_card), and how much it still takes
     // is not in any query: down in steps of a twelfth, to a quarter of what the free bytes promise.
     const int64_t first = ext_n_;
     idle_ = true;
     grow();
-    if (ext_per_layer_ > 0) return (uint64_t) ext_.bytes();
+    if (ext_per_layer_ > 0) return ext_bytes();
     if (first > 0) basalt::log::warn(s_.area.c_str(), "VRAM expert tier: %.2f GiB lie idle, no block of copies came to the card", (double) (free_b - std::min(free_b, leave + free_floor_)) / 1073741824.0);
     ext_n_ = 0;
     idle_ = false;
@@ -2370,7 +2381,7 @@ bool ExpertTier::lend(uint64_t bytes) {
         std::string w;
         if (!core::device_memory(-1, f, t, w)) return false;
         if (f >= bytes + free_floor_) return true;
-        if (f + (uint64_t) ext_.bytes() < bytes + free_floor_) return false;
+        if (f + ext_bytes() < bytes + free_floor_) return false;
         shrink();
         return true;
     }
@@ -2380,7 +2391,7 @@ bool ExpertTier::lend(uint64_t bytes) {
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
     if (free_b >= bytes + free_floor_) return true;
     const uint64_t miss = bytes + free_floor_ - free_b;
-    const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
+    const uint64_t beside = ext_per_layer_ ? ext_bytes() : 0;
     const int64_t mapped = cache_.mapped_bytes();
     int64_t keep_b = mapped;
     if (miss > beside) {   // whole segments of the arena's tail
@@ -2545,19 +2556,83 @@ void ExpertTier::grow() {
     while (ext_per_layer_ == 0 && ext_n_ > step && (ext_n_ - step) * 4 >= first) ext_n_ -= step, grow_once();
 }
 
+int64_t ExpertTier::open_more() {
+    static const bool on = [] { const char* e = std::getenv("BASALT_KRATER_BLOCKS"); return !(e && e[0] == '0'); }();
+    if (!on || !idle_ || !more_.empty() || ext_want_ <= ext_n_ || !peers_.empty() || any_per_expert()) return 0;
+    const int64_t blob = (int64_t) s_.layers[0].blob_bytes;
+    for (const auto& el : s_.layers)
+        if ((int64_t) el.blob_bytes != blob) return 0;   // split_ext moves the layers' borders: any slot may be any layer's
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::unique_ptr<core::ExpertCache>> slow;   // held, so that the driver looks elsewhere (device_take_local)
+    int64_t got = 0;
+    std::string each;
+    double t_open = 0;
+    const std::vector<int64_t> known = std::move(more_n_);
+    more_n_.clear();
+    size_t next = 0;
+    for (int64_t piece = 5; piece >= 1 && more_.size() < 16 && slow.size() < 4;) {   // slots a layer: 462, 185, 92 MiB for Mistral 5 Nano
+        if (next == known.size() && next > 0) break;   // all of them are back
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        if (!core::device_memory(-1, free_b, total_b, why)) break;
+        for (const auto& c : slow) free_b += (uint64_t) c->bytes();   // they lie in host memory but count as the card's
+        const int64_t left = std::min(ext_want_ - ext_n_ - got, core::policy::grow_slots(free_b, ext_leave_, free_floor_, one_each_,
+                                                                                         per_layer_, n_expert_, cap_per_layer_));
+        if (left < 1) break;
+        const int64_t n = std::min(next < known.size() ? known[next] : piece, left);
+        const auto t1 = std::chrono::steady_clock::now();
+        auto c = std::make_unique<core::ExpertCache>();
+        bool ok = c->open_sized(std::vector<int64_t>((size_t) (n * n_layers_), blob), n_layers_, n_expert_, why);
+        if (!ok) (void) cudaGetLastError();
+        t_open += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+#if defined(BASALT_BACKEND_HIP)
+        if (ok && !core::lies_on_card(const_cast<uint8_t*>(c->device_slot(0)), (size_t) c->bytes(), copy_stream_)) {
+            slow.push_back(std::move(c));
+            ok = false;
+        }
+#endif
+        if (ok) {
+            each += (each.empty() ? "" : " + ") + std::to_string(c->slots());
+            more_.push_back(std::move(c));
+            more_n_.push_back(n);
+            if (next < known.size()) ++next;
+            got += n;
+        } else {
+            next = known.size() + 1;   // the card changed: searched as at the start
+            piece = std::min(piece, n) / 2;
+        }
+    }
+    const size_t off = slow.size();
+    slow.clear();
+    if (got > 0) ++ext_gen_, cudaDeviceSynchronize();   // the blocks' zeroing is not ordered against the copy stream
+    basalt::log::info(s_.area.c_str(), "VRAM expert tier: %lld + %s expert copies in blocks, %lld in all (%zu blocks landed in host memory and were dropped), %.1f ms, %.1f of them in the driver",
+                      (long long) ext_.slots(), each.empty() ? "0" : each.c_str(), (long long) ext_slots(), off,
+                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), t_open);
+    return got;
+}
+
 void ExpertTier::grow_once() {
     if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid()) return;
     const int64_t n = ext_n_;
     split_ext(n);
+    const auto add_more = [&]() -> int64_t {
+        const int64_t more = open_more();
+        if (more < 1) return 0;
+        split_ext(n + more);
+        if (ext_lo_.back() <= ext_slots()) return more;
+        close_more();
+        split_ext(n);
+        return 0;
+    };
     if (ext_out_) {   // the block a prompt worked in: zeroed again (a kernel's last loads read past a blob), then refilled
         ext_out_ = false;
         if (cudaMemsetAsync(const_cast<uint8_t*>(ext_.device_slot(0)), 0, (size_t) ext_.bytes(), copy_stream_) != cudaSuccess ||
             cudaStreamSynchronize(copy_stream_) != cudaSuccess) {
             basalt::log::warn(s_.area.c_str(), "VRAM expert tier: the prompt's block did not clear: %s", cudaGetErrorString(cudaGetLastError()));
-            ext_.close();
+            close_ext();
             return;
         }
-        ext_per_layer_ = n;
+        ext_per_layer_ = n + add_more();
         owner_.resize((size_t) slot_total(), -1);
         busy_.resize((size_t) slot_total(), 0);
         restore(true);
@@ -2579,7 +2654,9 @@ void ExpertTier::grow_once() {
         return;
     }
 #endif
-    ext_per_layer_ = n;
+    ++ext_gen_;
+    const int64_t all = n + add_more();
+    ext_per_layer_ = all;
     owner_.resize((size_t) slot_total(), -1);
     busy_.resize((size_t) slot_total(), 0);
     basalt::log::info(s_.area.c_str(), "VRAM expert tier: %lld experts more beside the %lld of each layer (%lld to %lld a layer)", (long long) ext_lo_.back(),
@@ -2590,7 +2667,7 @@ void ExpertTier::grow_once() {
         return;
     }
     const int64_t promoted = promoted_;
-    seed_copies(n);
+    seed_copies(all);
     promoted_ = promoted;
 }
 

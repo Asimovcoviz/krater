@@ -30,8 +30,12 @@ int64_t proj_width(const Geometry& g) {
 // The forward's scratch of `R` rows through `a` (bytes -> pointer). `context`: the keys an attention row reads at most.
 // `batch`: a batch window's (every row on the window kernels, the attention a segment of at most kRows rows at a time);
 // otherwise more rows than kRows are a prompt chunk's, whose products have their own planes (prompt.hpp).
-template <class A>
-void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false, bool reuse = false) {
+// `after_proj` runs once `proj` has been taken (prompt_head_bytes).
+struct NoHook {
+    void operator()() const {}
+};
+template <class A, class H = NoHook>
+void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false, bool reuse = false, H&& after_proj = H{}) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
@@ -70,6 +74,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     auto temp = [&](int64_t n, float* reuse_row) { return share && n <= hidden ? reuse_row : f(n); };
     if (!share) w.hn = f(hidden);
     w.proj = (float*) a(std::max(proj, planes));
+    after_proj();
     if (pack && w.proj) w.xr = w.proj + prefix;
     if (share) w.xf = w.xr;
     // The last read of xa is the decay projection. The convolution history dies before the scan writes go.
@@ -208,6 +213,16 @@ uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share
         return nullptr;
     }, false, share);
     return sum;
+}
+
+uint64_t prompt_head_bytes(const Geometry& g, int R, int64_t context) {
+    Work w;
+    uint64_t sum = 0, head = 0;
+    lay_work(w, g, R, context, [&](size_t b) -> void* {
+        sum += (std::max<size_t>(b, 16) + 255) & ~uint64_t(255);   // as PromptBuffers::take rounds
+        return nullptr;
+    }, false, true, [&] { head = sum; });
+    return head;
 }
 
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs) {

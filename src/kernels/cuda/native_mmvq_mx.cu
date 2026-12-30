@@ -385,7 +385,8 @@ constexpr int kDotRows = 16, kDotWaves = 4;
 // LOAD: the scheduler spreads the sixteen rows' loads between the four columns' products, and a wave then waits for memory many
 // times a pass (4096 -> 3072, four columns: 26.6 us for 13 MB). 1: a pass's loads all go out at the end of the pass before, 18.0
 // us. 0: as the compiler places them, the fastest with ACT and, inside a window, for tall matrices. The bits are the same.
-template <int CT, bool GATHER, bool ACT = false, int LOAD = 0>
+// PAIRED: the grid turned, a tile in x and the rows in y: the tiles of the same rows start together and share the weights they read.
+template <int CT, bool GATHER, bool ACT = false, int LOAD = 0, bool PAIRED = false>
 __global__ void __launch_bounds__(kDotWaves * (ACT ? 64 : 32)) mxfp8_mmvq_dot_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
                                                                       float* __restrict__ Y, int n_in, int64_t y_stride, int ncols,
                                                                       const int* __restrict__ list, const int* __restrict__ count,
@@ -394,9 +395,10 @@ __global__ void __launch_bounds__(kDotWaves * (ACT ? 64 : 32)) mxfp8_mmvq_dot_ke
     using half2 = _Float16 __attribute__((ext_vector_type(2)));
     __shared__ float part[kDotWaves * (ACT ? 2 : 1)][CT][32];
     pdl_wait();
-    const int tid = threadIdx.x, lane = tid & 31, put = tid >> 5, y0 = blockIdx.y * CT;
+    const int tid = threadIdx.x, lane = tid & 31, put = tid >> 5;
+    const int bx = PAIRED ? blockIdx.y : blockIdx.x, y0 = (PAIRED ? blockIdx.x : blockIdx.y) * CT;
     const int wave = LOAD != 0 ? (int) __builtin_amdgcn_readfirstlane(put % kDotWaves) : put % kDotWaves;
-    const int row0 = ACT ? (blockIdx.x * 2 + put / kDotWaves) * kDotRows : blockIdx.x * kDotRows;
+    const int row0 = ACT ? (bx * 2 + put / kDotWaves) * kDotRows : bx * kDotRows;
     if (GATHER && row0 >= count[y0]) return;   // block-uniform
     const int64_t rb = (int64_t) (n_in / 128) * kMxBlock;
     const uint8_t* wr[kDotRows];
@@ -498,7 +500,7 @@ __global__ void __launch_bounds__(kDotWaves * (ACT ? 64 : 32)) mxfp8_mmvq_dot_ke
             sum += __shfl_xor_sync(0xffffffffu, sum, o);
         }
         const float d = q8_1_finite(amax / 127.0f);
-        uint8_t* q = reinterpret_cast<uint8_t*>(Y) + ((int64_t) (y0 + put) * (y_stride / 32) + blockIdx.x) * 36;
+        uint8_t* q = reinterpret_cast<uint8_t*>(Y) + ((int64_t) (y0 + put) * (y_stride / 32) + bx) * 36;
         reinterpret_cast<int8_t*>(q + 4)[lane] = q8_1_quant(v, d, amax);
         if (lane == 0) *reinterpret_cast<decltype(q8_1_ds(d, sum))*>(q) = q8_1_ds(d, sum);
         return;
@@ -508,6 +510,19 @@ __global__ void __launch_bounds__(kDotWaves * (ACT ? 64 : 32)) mxfp8_mmvq_dot_ke
     if (y0 + c >= ncols) return;
     Y[(int64_t) (y0 + c) * y_stride + row0 + r] = (part[0][c][r] + part[2][c][r]) + (part[1][c][r] + part[3][c][r]);
 #endif
+}
+
+// BASALT_KRATER_SIX=0: windows of five and six rows in two passes of four columns, as before.
+bool six_columns() {
+    static const bool on = std::getenv("BASALT_KRATER_SIX") == nullptr || std::getenv("BASALT_KRATER_SIX")[0] != '0';
+    return on;
+}
+
+// Seven and eight columns as pairs of tiles side by side (PAIRED): 18432 x 3072 in 93 us instead of 110, the same bits. Five and
+// six have their own kernel, as fast. BASALT_KRATER_PAIRED=0: one tile after the other.
+bool paired(int ncols) {
+    static const bool on = std::getenv("BASALT_KRATER_PAIRED") == nullptr || std::getenv("BASALT_KRATER_PAIRED")[0] != '0';
+    return on && (ncols == 7 || ncols == 8);
 }
 
 // BASALT_KRATER_DOT=0: the replayed fragments instead.
@@ -544,9 +559,13 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
         };
         const auto width = [&](auto load) {
             constexpr int L = decltype(load)::value;
-            if (ncols == 1) go(mxfp8_mmvq_dot_kernel<1, false, false, L>, 1);
+            if (paired(ncols))
+                launch_pdl(mxfp8_mmvq_dot_kernel<4, false, false, L, true>, dim3(2u, (unsigned) (n_out / kDotRows)), dim3(kDotWaves * 32), 0, s,
+                           w, x, y, n_in, (int64_t) n_out, ncols, (const int*) nullptr, (const int*) nullptr, 0.0f);
+            else if (ncols == 1) go(mxfp8_mmvq_dot_kernel<1, false, false, L>, 1);
             else if (ncols == 2) go(mxfp8_mmvq_dot_kernel<2, false, false, L>, 2);
-            else go(mxfp8_mmvq_dot_kernel<4, false, false, L>, 4);   // 3 too: a kernel of three columns took 2.5 times as long
+            else if (ncols <= 4 || ncols > 6 || !six_columns()) go(mxfp8_mmvq_dot_kernel<4, false, false, L>, 4);   // 3 too: a kernel of three columns took 2.5 times as long
+            else go(mxfp8_mmvq_dot_kernel<6, false, false, L>, 6);   // five and six columns read the matrix once
         };
         static const bool as_was = std::getenv("BASALT_KRATER_MMVQ_LOADS") != nullptr && std::getenv("BASALT_KRATER_MMVQ_LOADS")[0] == '0';   // measuring
         if (as_was) width(std::integral_constant<int, 0>{});
@@ -737,9 +756,14 @@ bool native_mxfp8_mmvq_relu2_q8(const void* weights, const void* x_q8_1, void* y
                    (cudaStream_t) stream, (const uint8_t*) weights, (const uint32_t*) x_q8_1, (float*) y_q8_1, n_in, (int64_t) n_out,
                    ncols, (const int*) nullptr, (const int*) nullptr, cap);
     };
-    if (ncols == 1) go(mxfp8_mmvq_dot_kernel<1, false, true>, 1);
+    if (paired(ncols) && n_out > 4096)   // the shared expert's 4096 rows: 29 us against 27
+        launch_pdl(mxfp8_mmvq_dot_kernel<4, false, true, 0, true>, dim3(2u, (unsigned) (n_out / 32)), dim3(kDotWaves * 64), 0,
+                   (cudaStream_t) stream, (const uint8_t*) weights, (const uint32_t*) x_q8_1, (float*) y_q8_1, n_in, (int64_t) n_out,
+                   ncols, (const int*) nullptr, (const int*) nullptr, cap);
+    else if (ncols == 1) go(mxfp8_mmvq_dot_kernel<1, false, true>, 1);
     else if (ncols == 2) go(mxfp8_mmvq_dot_kernel<2, false, true>, 2);
-    else go(mxfp8_mmvq_dot_kernel<4, false, true>, 4);
+    else if (ncols <= 4 || ncols > 6 || !six_columns()) go(mxfp8_mmvq_dot_kernel<4, false, true>, 4);
+    else go(mxfp8_mmvq_dot_kernel<6, false, true>, 6);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("native MXFP8 MMVQ with a squared ReLU: ") + cudaGetErrorString(e));
     return true;

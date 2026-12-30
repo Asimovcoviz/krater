@@ -2,6 +2,7 @@
 // stream with an admission threshold exactly as a host model of the rule does, and every resident slot holds the pack's bytes.
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
@@ -84,13 +85,170 @@ struct Model {
     }
 };
 
+// Krater, fill_idle: copies beside fixed homes in a first block and further small ones. A prompt borrows the first alone and
+// the others close; when they come back at other addresses, a caller's table kept by places_moved follows. Every address
+// is checked against the pack's bytes, in the table and from locate.
+void multi_block_test() {
+    constexpr int kWide = 1024, kHomes = 8;
+    const uint64_t big = kernels::native_expert_layout(kQ4K, kQ4K, kWide, kWide).bytes;
+    const std::string wide_path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_test_blocks.bin";
+    std::vector<uint8_t> wide((size_t) kLayers * kExperts * big);
+    {
+        Lcg r{99};
+        for (uint8_t& b : wide) b = (uint8_t) r.next();
+        std::ofstream f(wide_path, std::ios::binary | std::ios::trunc);
+        f.write((const char*) wide.data(), (std::streamsize) wide.size());
+    }
+    const int wide_fd = platform::open_fd_utf8(wide_path);
+    CHECK(wide_fd >= 0);
+    core::ExpertTierSpec spec;
+    spec.area = "basalt test";
+    spec.name = "test";
+    spec.n_layers = kLayers;
+    spec.n_expert = kExperts;
+    spec.top_k = 1;
+    spec.n_embd = kWide;
+    spec.n_ff = kWide;
+    for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * big, big, 0.f});
+    spec.path = wide_path;
+    spec.fd = wide_fd;
+    spec.range = core::FileRange(wide_path, 0, wide.size());
+    spec.diag_tier_ram = kExperts;
+    spec.keep_homes = true;
+    spec.admit_uses = 1;
+    spec.ext_first_layer = kLayers - 1;
+    spec.ext_first_most = 30;
+    spec.ext_weights = {2.f, 1.f, 1.f};
+    spec.first_block_copies = 9;
+    core::ExpertTier tier(spec);
+    float* h_rows = nullptr;
+    CHECK(cudaHostAlloc((void**) &h_rows, 128 * kWide * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+    size_t free_b = 0, total_b = 0;
+    core::LoadPlan plan;
+    std::string err;
+    uint64_t free_now = 0, total_now = 0;
+    CHECK(core::device_memory(-1, free_now, total_now, err));
+    core::ExpertTier::Reserve reserve;   // all but about kHomes a layer: the prompt's room, which fill_idle fills later
+    reserve.homes = reserve.beside_homes = free_now - (uint64_t) kHomes * kLayers * big - kLayers * big / 2;
+    bool ok = wide_fd >= 0 && tier.open(reserve, h_rows, plan, err);
+    if (ok) {
+        core::Loader loader;
+        ok = loader.run(plan, err) && tier.attach(err);
+    }
+    if (!ok) std::fprintf(stderr, "blocks: %s\n", err.c_str());
+    CHECK(ok);
+    if (ok) {
+        const int64_t homes = tier.slots();
+        CHECK(homes > 0 && homes < (int64_t) kLayers * kExperts);
+        const uint64_t filled = tier.fill_idle(64ull << 20);
+        const int64_t full = tier.slots();
+        std::printf("expert_tier_test: blocks: %lld homes, %lld copies (%llu MiB)\n", (long long) homes, (long long) (full - homes), (unsigned long long) (filled >> 20));
+        CHECK(full - homes > 9);                                 // more than the first block
+        CHECK(filled >= (uint64_t) (full - homes) * big);
+        std::vector<const uint8_t*> table((size_t) kLayers * kExperts, nullptr);
+        core::ExpertTier::Places seen;
+        std::vector<int32_t> which;
+        std::vector<uint8_t> back(big);
+        int followed = 0;
+        auto right = [&](int64_t want) {   // the table as Mistral's experts.cpp keeps it, then every address's bytes
+            const bool some = tier.places_moved(seen, which);
+            followed += some;
+            const size_t n = some ? which.size() : table.size();
+            for (size_t i = 0; i < n; ++i) {
+                const size_t at = some ? (size_t) which[i] : i;
+                table[at] = tier.locate((int) (at / kExperts), (int) (at % kExperts)).dev;
+            }
+            int64_t on = 0;
+            bool good = true;
+            std::vector<uintptr_t> addresses;   // as integers: they come from separate allocations
+            for (size_t at = 0; at < table.size(); ++at) {
+                const uint8_t* dev = tier.locate((int) (at / kExperts), (int) (at % kExperts)).dev;
+                good = good && dev == table[at];
+                if (!dev) continue;
+                ++on, addresses.push_back(reinterpret_cast<uintptr_t>(dev));
+                good = good && cudaMemcpy(back.data(), dev, big, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                       std::memcmp(back.data(), wide.data() + at * big, big) == 0;
+            }
+            std::sort(addresses.begin(), addresses.end());
+            for (size_t i = 1; i < addresses.size(); ++i) good = good && addresses[i] - addresses[i - 1] >= big;   // no two share a place
+            return good && on == want;
+        };
+        Lcg r{777};
+        auto run = [&](int tokens) {
+            for (int t = 0; t < tokens; ++t) {
+                tier.begin_token(1);
+                for (int l = 0; l < kLayers; ++l) {
+                    const int32_t id = (int32_t) (r.next() % kExperts);
+                    core::ExpertTier::Lookup lk;
+                    CHECK(tier.lookup(l, &id, 1, lk, err));
+                    tier.promote(l, lk);
+                    tier.pump(-1, core::ExpertTier::kAllPieces);
+                }
+            }
+            tier.settle();
+        };
+        CHECK(right(full));
+        run(300);
+        CHECK(right(full));
+        std::vector<void*> wall;
+        for (int round = 0; round < 6; ++round) {   // reads: borrow, work in the loan, give back
+            uint8_t* loan = nullptr;
+            size_t bytes = 0;
+            CHECK(tier.borrow_ext(loan, bytes));
+            CHECK(loan != nullptr && bytes >= 9 * big && bytes < 10 * big);   // the first block, whole and alone
+            CHECK(tier.slots() == homes);
+            CHECK(cudaMemset(loan, 0xAB, bytes) == cudaSuccess);
+            if (round % 2 == 0) CHECK(right(homes));   // else the table sees only the state after the return
+            void* w = nullptr;   // what takes the closed blocks' place, so that they come back elsewhere
+            if (cudaMalloc(&w, (size_t) 15 * big) == cudaSuccess) {
+                cudaMemset(w, 0xCD, (size_t) 15 * big);
+                wall.push_back(w);
+            }
+            tier.grow();
+            CHECK(tier.slots() == full);
+            CHECK(right(full));
+            run(100);
+            CHECK(right(full));
+        }
+        for (int round = 0; round < 3; ++round) {   // a picture or a cache that grows: all copies go and come back
+            CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+            CHECK(!tier.lend((uint64_t) free_b + (uint64_t) (full + kLayers * kExperts) * big));   // more than there is: nothing given up
+            CHECK(tier.slots() == full);
+            if (round == 0) CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + 12 * big));   // more than the first block has
+            else tier.shrink();
+            CHECK(tier.slots() == homes);
+            if (round != 1) CHECK(right(homes));
+            tier.grow();
+            CHECK(tier.slots() == full);
+            CHECK(right(full));
+            run(50);
+            CHECK(right(full));
+        }
+        CHECK(followed > 5);   // the short way was taken too
+        for (void* w : wall) cudaFree(w);
+    }
+    cudaFreeHost(h_rows);
+    platform::close_fd(wide_fd);
+}
+
 }  // namespace
 
-int main() {
+// --multi-block-only: just multi_block_test
+int main(int argc, char** argv) {
+    const bool blocks_only = argc > 1 && std::strcmp(argv[1], "--multi-block-only") == 0;
+    if (argc > 2 || (argc == 2 && !blocks_only)) {
+        std::fprintf(stderr, "usage: expert_tier_test [--multi-block-only]\n");
+        return 2;
+    }
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
         std::printf("expert_tier_test: no GPU, skipped\n");
         return 77;
+    }
+    if (blocks_only) {
+        multi_block_test();
+        std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");
+        return g_fail ? 1 : 0;
     }
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(kQ4K, kQ4K, kDim, kDim);
     const uint64_t blob = L.bytes;
@@ -830,6 +988,7 @@ int main() {
             platform::close_fd(v8_fd);
         }
     }
+    multi_block_test();
     platform::close_fd(fd);
     std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;

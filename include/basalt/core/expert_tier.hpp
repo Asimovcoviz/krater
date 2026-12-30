@@ -115,6 +115,9 @@ struct ExpertTierSpec {
     int ext_first_layer = -1;
     /// Krater: at most this many of them for ext_first_layer; -1: until the card holds all of its experts.
     int ext_first_most = -1;
+    /// Tests: about this many copies, all layers together, in fill_idle's first block (0: as many as fit). Every layer gets
+    /// the same number of slots, rounded down but at least one, so a value below n_layers still gives n_layers copies.
+    int first_block_copies = 0;
     /// Krater: what is left of the slots beside the homes in these proportions (one weight per layer, ext_first_layer's unused).
     /// The homes are the same in every layer, but a window waits for the CPU only where many experts are missing at once: the
     /// copies belong to those layers. Empty: evenly.
@@ -334,6 +337,7 @@ public:
         std::vector<int32_t> res, ram, phys;
         const uint8_t* at[2] = {};
         int64_t live[2] = {}, base = 0, file = 0;
+        uint64_t gen = 0;   // Krater: the blocks beside the homes at that look (ext_gen_)
     };
     /// Krater: the experts (layer * n_expert + e) whose place may differ from the last look go into `which`, and `seen` follows. False:
     /// the slots themselves moved (or it is the first look), every expert may. Exact and a few microseconds, where asking `locate` for
@@ -554,6 +558,29 @@ private:
     int64_t ext_at(int l) const { return base_slots() + (ext_per_layer_ ? ext_lo_[(size_t) l] : 0); }
     int64_t ext_len(int l) const { return ext_per_layer_ ? ext_lo_[(size_t) l + 1] - ext_lo_[(size_t) l] : 0; }
     void split_ext(int64_t n);              ///< ext_lo_ for `n` slots a layer
+    /// Krater: further blocks of copies behind `ext_`. Their slot numbers continue after the last slot in `ext_`. The card
+    /// often has no room for one block of all the idle VRAM, but does for several small ones. A prompt borrows only `ext_` and
+    /// these blocks close (borrow_ext), so it has as much room as without them. BASALT_KRATER_BLOCKS=0: `ext_` alone.
+    std::vector<std::unique_ptr<core::ExpertCache>> more_;
+    int64_t ext_want_ = 0;                  ///< fill_idle's plan: slots a layer in all blocks together
+    uint64_t ext_leave_ = 0;                ///< fill_idle's `leave`
+    std::vector<int64_t> more_n_;           ///< the further blocks that found a place last time (slots a layer): after a read they open without a search
+    uint64_t ext_gen_ = 0;                  ///< counts every opening and closing of a block: a slot number may mean another address since
+    int64_t open_more();                    ///< the slots a layer the further blocks hold now
+    void close_more() {
+        if (!more_.empty()) more_.clear(), ++ext_gen_;
+    }
+    void close_ext() { ext_.close(), ++ext_gen_; }
+    int64_t ext_slots() const {
+        int64_t n = ext_.slots();
+        for (const auto& m : more_) n += m->slots();
+        return n;
+    }
+    uint64_t ext_bytes() const {
+        uint64_t n = (uint64_t) ext_.bytes();
+        for (const auto& m : more_) n += (uint64_t) m->bytes();
+        return n;
+    }
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass
     std::chrono::steady_clock::time_point ram_t0_{};
     int64_t ext_n_ = 0;                     ///< the slots per layer `grow` opens in `ext_`: planned at the start (and by replan)

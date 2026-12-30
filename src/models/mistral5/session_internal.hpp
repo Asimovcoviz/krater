@@ -68,6 +68,8 @@ struct Work {
 struct PromptBuffers;
 /// Count a prompt chunk's scratch either disjoint for tier placement, or shared as allocated.
 uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share);
+/// Krater: of that shared scratch the bytes up to and with `proj`, its largest buffer, counted as PromptBuffers::take carves them.
+uint64_t prompt_head_bytes(const Geometry& g, int R, int64_t context);
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs);
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.

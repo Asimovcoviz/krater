@@ -177,6 +177,12 @@ void* PromptBuffers::take(size_t bytes, bool& ok) {
     return base + left;
 }
 
+// BASALT_KRATER_CARD_CHUNKS=0: chunks as wide as the free bytes allow, wherever the driver lays their largest buffer.
+static bool card_chunks() {
+    static const bool on = std::getenv("BASALT_KRATER_CARD_CHUNKS") == nullptr || std::getenv("BASALT_KRATER_CARD_CHUNKS")[0] != '0';
+    return on;
+}
+
 static core::BudgetWatch budget_watch;   // over the first prompts after a load (while the crumbs are on)
 
 // Measuring: the card's room as the runtime and as the OS see it.
@@ -389,7 +395,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         std::vector<int> rings = parts == 1 ? std::vector<int>{2} : wide_ ? std::vector<int>{4, 3, 2} : std::vector<int>{8, 6, 4, 3, 2};
         if (force && parts > 1) rings = {std::clamp(std::atoi(force), 2, (int) kRing)};
         // The fewest passes (each copies every expert the card lacks), then the most buffers, then the fewest chunks.
+        // Krater: a loan too small for everything up to the largest buffer sent that one to the driver, which laid it into host
+        // memory (28 GB/s) though the card had room. Such widths are left out, unless no width at all would remain.
         bool found = false;
+        for (int bound = card_chunks() && loan_b > 0 ? 1 : 0; !found && bound >= 0; --bound)
         for (int passes = (rows + kPassRows - 1) / kPassRows; !found && passes <= (rows + kMinChunk - 1) / kMinChunk; ++passes) {
             const int reach = ((rows + passes - 1) / passes + kMinChunk - 1) / kMinChunk * kMinChunk;
             for (const int ring : rings) {
@@ -399,6 +408,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                     const uint64_t need = base + ring * part_b + work_bytes(width) - savings() +
                                           (uint64_t) (chunks - 1) * width * pass_row_bytes(g);
                     if (free_b < need) continue;
+                    if (bound && prompt_head_bytes(g, width, m_.context()) > (loan_b & ~size_t(4095))) continue;
                     found = true, chosen = chunks, ring_n_ = ring;
                 }
                 if (found) break;
@@ -471,8 +481,20 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     stage_block_ = fixed ? kStageBlock : ring_n_ * stage_n_;
     if (core::KraterTime::get().crumbs_on()) budget_watch.start();
     say_room("before");
-    const cudaError_t status = alloc_all();
+    cudaError_t status = alloc_all();
     say_room("after");
+    for (int again = 0; again < 2 && card_chunks() && status == cudaSuccess && !bufs_.local && fixed && rows_ > kMinChunk; ++again) {   // no larger buffer in host memory
+        const int was = rows_, stage = stage_n_;
+        free_all();
+        rows_ = fit_ = std::max(kMinChunk, (rows_ / 2) & ~511);
+        pass = 1;
+        bufs_.base = loan;
+        bufs_.left = loan_b & ~size_t(4095);
+        stage_n_ = stage;
+        basalt::log::warn("basalt mistral5", "prompt path: a %d-row buffer was allocated in host memory. Retrying with %d rows", was, rows_);
+        status = alloc_all();
+        say_room("after the fallback");
+    }
     if (static bool first = true; first && status == cudaSuccess && core::KraterTime::get().crumbs_on()) {   // tests against the card's loss at the first product
         first = false;
         if (const char* e = std::getenv("BASALT_KRATER_REST")) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(e)));
@@ -489,13 +511,27 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     pass_io_.assign(1, w_->io);
     for (int s = 1; s < pass; ++s) {
         bool ok = true;
+        bufs_.local = true;
+        const size_t owned = bufs_.owned.size(), left = bufs_.left;
+        const auto give_back = [&] {   // a rejected chunk's buffers must not take up memory for the whole prompt
+            for (size_t i = owned; i < bufs_.owned.size(); ++i) cudaFree(bufs_.owned[i]);
+            bufs_.owned.resize(owned);
+            bufs_.left = left;
+        };
         float* sb = (float*) bufs_.take((size_t) rows_ * (kStreams + g.mtp_fuse) * g.n_embd * 4, ok);
         int32_t* io = ok ? (int32_t*) bufs_.take((size_t) 2 * rows_ * 4, ok) : nullptr;
         if (!ok) {   // fewer chunks a pass: those that fit
-            if (cudaGetLastError() == cudaErrorMemoryAllocation) break;
+            if (cudaGetLastError() == cudaErrorMemoryAllocation) {
+                give_back();
+                break;
+            }
             free_all();
             err = "cannot allocate the prompt pass";
             return false;
+        }
+        if (card_chunks() && !bufs_.local) {   // streams in host memory cost more than another pass
+            give_back();
+            break;
         }
         pass_streams_.push_back(sb);
         pass_io_.push_back(io);
