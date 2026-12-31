@@ -154,10 +154,12 @@ class _Renderer(frontend.ChatTemplate):
 
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
         tools = [t if "function" in t else {"type": "function", "function": t} for t in tools] if tools else tools
-        shut = kwargs.pop("thinking_shut", False) and add_generation_prompt and messages and messages[-1].get("role") != "assistant"
+        off = bool(kwargs.pop("thinking_shut", False))
+        shut = off and add_generation_prompt and messages and messages[-1].get("role") != "assistant"
         # A shut prompt ends with [THINK][/THINK]; earlier assistant turns carry the same empty block, so a growing
         # conversation keeps the exact prefix the previous turn generated from (prompt cache hit, no boundary mismatch).
-        text = super().render(messages, tools=tools, add_generation_prompt=add_generation_prompt, empty_thinking=shut, **kwargs)
+        # That holds for every prompt with thinking off, also one that ends in an assistant prefill and adds no block.
+        text = super().render(messages, tools=tools, add_generation_prompt=add_generation_prompt, empty_thinking=off, **kwargs)
         return text + THINK + THINK_END if shut else text
 
 
@@ -192,8 +194,9 @@ class Mistral5(Dialect):
 
     def template(self, source):
         # packs of the consolidated release carry none, and the server's bundled one is another model's: then the one the
-        # model's GGUF release (NemoChonk-Nano-95B-A7B-Preview) names
-        if "[MODEL_SETTINGS]" not in source:
+        # model's GGUF release (NemoChonk-Nano-95B-A7B-Preview) names.  A pack's own template that does not know
+        # `empty_thinking` would drop the empty block from the history: the bundled one replaces it too
+        if "[MODEL_SETTINGS]" not in source or "empty_thinking" not in source:
             source = (Path(__file__).resolve().parent / "mistral5_template.jinja").read_text(encoding="utf-8")
         return _Renderer(source)
 

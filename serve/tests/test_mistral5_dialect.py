@@ -68,6 +68,65 @@ class Prompt(unittest.TestCase):
         self.assertTrue(second.startswith(first), second)
         self.assertTrue(second[len(first):].startswith("OK</s>[INST]V[/INST][THINK][/THINK]"), second)
 
+    def body(self, messages, **kw):
+        """The prompt from the first [INST] on."""
+        return self.render(messages, **kw).split("[/MODEL_SETTINGS]", 1)[1]
+
+    def test_shut_consecutive_assistant_messages(self):
+        # one turn in several messages: one empty block, and the texts stay two paragraphs
+        t = self.body([{"role": "user", "content": "U"}, {"role": "assistant", "content": "A"},
+                       {"role": "assistant", "content": "B"}, {"role": "user", "content": "V"}], enable_thinking=False)
+        self.assertEqual(t, "[INST]U[/INST][THINK][/THINK]A\n\nB</s>[INST]V[/INST][THINK][/THINK]")
+
+    def test_shut_prefill_and_no_generation_prompt(self):
+        user, again = {"role": "user", "content": "U"}, {"role": "user", "content": "V"}
+        reply = {"role": "assistant", "content": "A"}
+        base = self.body([user, reply, again], enable_thinking=False)
+        prefill = self.body([user, reply, again, {"role": "assistant", "content": "B", "prefix": True}], enable_thinking=False)
+        self.assertEqual(prefill, base + "B")
+        d = dialect_for("mistral5", SOURCE)
+        closed = d.template(SOURCE).render([user, reply, again], add_generation_prompt=False,
+                                           **d.template_kwargs({"enable_thinking": False}))
+        self.assertEqual(closed.split("[/MODEL_SETTINGS]", 1)[1] + "[THINK][/THINK]", base)
+
+    def test_shut_tool_call_history(self):
+        call = {"id": "c1", "function": {"name": "read", "arguments": {"p": "a"}}}
+        messages = [{"role": "user", "content": "U"}, {"role": "assistant", "content": None, "tool_calls": [call]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "X"}]
+        t = self.body(messages, enable_thinking=False)
+        self.assertEqual(t, '[INST]U[/INST][THINK][/THINK][TOOL_CALLS]read[ARGS]{"p": "a"}</s>'
+                            '[TOOL_RESULTS]X[/TOOL_RESULTS][THINK][/THINK]')
+
+    def test_shut_keeps_thinking_in_history(self):
+        # reasoning the history carries, as a field or as a content part, stands in place of the empty block
+        want = "[INST]U[/INST][THINK]R[/THINK]A</s>[INST]V[/INST][THINK][/THINK]"
+        for reply in ({"content": "A", "reasoning_content": "R"},
+                      {"content": [{"type": "thinking", "thinking": "R"}, {"type": "text", "text": "A"}]}):
+            t = self.body([{"role": "user", "content": "U"}, {"role": "assistant", **reply},
+                           {"role": "user", "content": "V"}], enable_thinking=False)
+            self.assertEqual(t, want)
+        t = self.body([{"role": "user", "content": "U"}, {"role": "assistant", "content": [{"type": "text", "text": "A"}]},
+                       {"role": "user", "content": "V"}], enable_thinking=False)
+        self.assertEqual(t, want.replace("[THINK]R[/THINK]", "[THINK][/THINK]"))
+
+    def test_pack_template_without_empty_thinking(self):
+        # a pack's own template that writes the settings but not the empty block gives way to the bundled one
+        messages = [{"role": "user", "content": "U"}, {"role": "assistant", "content": "A"}, {"role": "user", "content": "V"}]
+        d = dialect_for("mistral5", SOURCE)
+        kw = d.template_kwargs({"enable_thinking": False})
+        got = d.template("[MODEL_SETTINGS]an older template[/MODEL_SETTINGS]").render(messages, **kw)
+        self.assertEqual(got, d.template(SOURCE).render(messages, **kw))
+        own = "[MODEL_SETTINGS]{{ empty_thinking }}"          # one that knows it stays
+        self.assertEqual(d.template(own).render(messages, **kw), "[MODEL_SETTINGS]True[THINK][/THINK]")
+
+    def test_thinking_on_writes_no_empty_block(self):
+        messages = [{"role": "user", "content": "U"}, {"role": "assistant", "content": "A"},
+                    {"role": "assistant", "content": "B"}, {"role": "user", "content": "V"}]
+        for effort in ("low", "high", "max"):
+            self.assertEqual(self.render(messages, enable_thinking=True, reasoning_effort=effort),
+                             '<s>[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]'
+                             "[INST]U[/INST]A\n\nB</s>[INST]V[/INST]")
+
 
 class Reply(unittest.TestCase):
     def same(self, text, **want):

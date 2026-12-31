@@ -102,7 +102,8 @@ public:
     /// model wrote it is respelled against these before `best` matches it by ids (Request::respell_prompt).
     void each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const;
 
-    /// Indexed checkpoint prefixes shorter than the live end of each stored conversation of this identity:
+    /// Indexed checkpoint prefixes with no pictures, shorter than the live end of each stored conversation of this
+    /// identity (which may hold pictures after the checkpoint):
     /// the tokens are borrowed for the callback (copy what must outlive it). Used to respell a prompt whose
     /// reply bytes match an earlier checkpoint but whose token boundaries differ (upstream Basalt #5172).
     void each_checkpoint_ids(bool cvec, const std::function<void(std::span<const int32_t>)>& f) const;

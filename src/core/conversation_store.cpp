@@ -765,9 +765,10 @@ void ConversationStore::each_checkpoint_ids(bool cvec, const std::function<void(
     if (!open_) return;
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& e : entries_) {
-        if (!e->mine || e->cvec != cvec || !e->imgs.empty() || e->ids.empty()) continue;
+        if (!e->mine || e->cvec != cvec || e->ids.empty()) continue;
         for (int64_t len : e->checks)
-            if (len > 0 && (size_t) len < e->ids.size()) f(std::span<const int32_t>(e->ids).first((size_t) len));
+            if (len > 0 && (size_t) len < e->ids.size() && count_imgs_below(e->imgs, len) == 0)
+                f(std::span<const int32_t>(e->ids).first((size_t) len));
     }
 }
 

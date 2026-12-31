@@ -69,9 +69,11 @@
         {%- if message.reasoning_content -%}
             {{- '[THINK]' + message.reasoning_content + '[/THINK]' -}}
             {%- set ns.text = false -%}
-        {%- elif empty_thinking -%}
-            {{- '[THINK][/THINK]' -}}
-            {%- set ns.text = false -%}
+        {%- elif empty_thinking and first -%}
+            {%- set parts = [] if not message.content or message.content is string else message.content -%}
+            {%- if not parts | selectattr('type', 'equalto', 'thinking') | list -%}
+                {{- '[THINK][/THINK]' -}}
+            {%- endif -%}
         {%- endif -%}
         {{- content(message, ns) -}}
         {%- if first %}{% set ns.calls = [] %}{% endif -%}

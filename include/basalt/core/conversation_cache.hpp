@@ -625,12 +625,13 @@ public:
             if (e.cvec == cvec && e.live.imgs.empty() && !e.live.ids.empty()) f(e.live.ids);
     }
 
-    /// Checkpoint prefixes shorter than a parked conversation's live end, for the same respell as
+    /// Checkpoint prefixes with no pictures, shorter than a parked conversation's live end (which may hold pictures
+    /// after the checkpoint), for the same respell as
     /// ConversationStore::each_checkpoint_ids (upstream Basalt #5172).
     template <class F>
     void each_checkpoint_ids(bool cvec, F&& f) const {
         for (const auto& e : entries_) {
-            if (e.cvec != cvec || !e.live.imgs.empty() || e.live.ids.empty()) continue;
+            if (e.cvec != cvec || e.live.ids.empty()) continue;
             for (const auto& c : e.checkpoints)
                 if (c.imgs.empty() && !c.ids.empty() && c.ids.size() < e.live.ids.size())
                     f(std::span<const int32_t>(c.ids));

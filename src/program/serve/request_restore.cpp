@@ -27,7 +27,7 @@ bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<Img
 // Pictures in the held conversation have to be the prompt's own, in the same order; ones after its end move with the
 // prompt's tail (respell_media).
 void Request::respell_prompt() {
-    if (geni || ppl != nullptr || !runtime_.text_tokenizer_note.empty()) return;
+    if (ppl != nullptr || !runtime_.text_tokenizer_note.empty()) return;
     const auto bytes = [this](int32_t id) { return runtime_.token_bytes(id); };
     const std::vector<int32_t>* best = nullptr;
     std::vector<int32_t> best_ids;   // owned copy: a disk checkpoint prefix is borrowed
@@ -52,11 +52,13 @@ void Request::respell_prompt() {
     const auto slot_name = [](int slot) {
         return [slot] { return slot < 0 ? std::string("the live conversation") : "slot " + std::to_string(slot); };
     };
-    if (runtime_.live_ok) offer(runtime_.live, runtime_.live_imgs, slot_name(own_slot));
-    // the live chain's checkpoints: a prompt that leaves the conversation at an earlier turn (a client's fork that
-    // shares its history up to there) meets one of them, not the live end
-    if (runtime_.cvec_cached == want_cvec)
+    // the live conversation and its checkpoints, when they hold this request's control-vector state (after a cold start
+    // or in a slot not used yet they may not; the tiers below are still offered).  A prompt that leaves the conversation
+    // at an earlier turn (a client's fork that shares its history up to there) meets a checkpoint, not the live end
+    if (runtime_.cvec_cached == want_cvec) {
+        if (runtime_.live_ok) offer(runtime_.live, runtime_.live_imgs, slot_name(own_slot));
         for (const ConvCheckpoint& c : runtime_.checks) offer(c.ids, c.imgs, [&] { return "a checkpoint of " + slot_name(own_slot)(); });
+    }
     if (!in_slot && runtime_.slots_share_cells())
         for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
             const BSlot& sl = runtime_.bs[(size_t) b];
@@ -182,7 +184,7 @@ Flow Request::restore() {
     from_live = false;
     // the slot this request reads into: its own conversation is `live` already
     own_slot = in_slot ? slot_b : runtime_.slot0_solo() ? 0 : -1;
-    if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) respell_prompt();
+    if (runtime_.o.prompt_cache > 0) respell_prompt();
     if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) {
         if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs)) { resume = (int64_t) runtime_.live.size(); from_live = true; }
         for (const ConvCheckpoint& c : runtime_.checks)
