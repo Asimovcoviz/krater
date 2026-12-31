@@ -59,6 +59,15 @@ class Prompt(unittest.TestCase):
         self.assertTrue(off.endswith('{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]U[/INST][THINK][/THINK]'), off)
         self.assertTrue(self.render([{"role": "user", "content": "U"}], reasoning_effort="low").endswith("[INST]U[/INST]"))
 
+    def test_shut_history_keeps_the_prefix(self):
+        # with thinking off the prompt ends [THINK][/THINK]; an assistant turn in history must carry the same empty
+        # block before its content, or the next turn's prompt stops matching the ids the previous turn generated.
+        first = self.render([{"role": "user", "content": "U"}], enable_thinking=False)
+        second = self.render([{"role": "user", "content": "U"}, {"role": "assistant", "content": "OK"},
+                              {"role": "user", "content": "V"}], enable_thinking=False)
+        self.assertTrue(second.startswith(first), second)
+        self.assertTrue(second[len(first):].startswith("OK</s>[INST]V[/INST][THINK][/THINK]"), second)
+
 
 class Reply(unittest.TestCase):
     def same(self, text, **want):

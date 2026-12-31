@@ -32,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -95,6 +96,16 @@ public:
     /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and control-vector
     /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.
     Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec) const;
+
+    /// Each stored conversation of this identity with no pictures and the control-vector state `cvec`: its live tokens,
+    /// under the store's lock (copy what must outlive the call).  A prompt that spells a reply in other pieces than the
+    /// model wrote it is respelled against these before `best` matches it by ids (Request::respell_prompt).
+    void each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const;
+
+    /// Indexed checkpoint prefixes shorter than the live end of each stored conversation of this identity:
+    /// the tokens are borrowed for the callback (copy what must outlive it). Used to respell a prompt whose
+    /// reply bytes match an earlier checkpoint but whose token boundaries differ (upstream Basalt #5172).
+    void each_checkpoint_ids(bool cvec, const std::function<void(std::span<const int32_t>)>& f) const;
 
     /// Bytes `load` allocates for `m` (the RAM admission's figure); with `kv` false, those of a load that leaves the
     /// K/V in its files.

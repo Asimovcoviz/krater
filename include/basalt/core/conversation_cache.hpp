@@ -19,6 +19,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -613,6 +614,27 @@ public:
         auto& newest = entries_.back();
         newest.parked_at = newest.last_hit = conversation_monotonic_ns();
         return drop_superseded(ids, images, checkpoints, cvec, /*recycle_limit=*/0, /*keep_newest=*/true);
+    }
+
+    /// Each parked conversation with no pictures and the control-vector state `cvec`: its live tokens, the model's own
+    /// pieces.  A prompt that spells a reply in other pieces is respelled against these before `best` matches it by
+    /// ids (Request::respell_prompt); the references hold until the cache next changes.
+    template <class F>
+    void each_live_ids(bool cvec, F&& f) const {
+        for (const auto& e : entries_)
+            if (e.cvec == cvec && e.live.imgs.empty() && !e.live.ids.empty()) f(e.live.ids);
+    }
+
+    /// Checkpoint prefixes shorter than a parked conversation's live end, for the same respell as
+    /// ConversationStore::each_checkpoint_ids (upstream Basalt #5172).
+    template <class F>
+    void each_checkpoint_ids(bool cvec, F&& f) const {
+        for (const auto& e : entries_) {
+            if (e.cvec != cvec || !e.live.imgs.empty() || e.live.ids.empty()) continue;
+            for (const auto& c : e.checkpoints)
+                if (c.imgs.empty() && !c.ids.empty() && c.ids.size() < e.live.ids.size())
+                    f(std::span<const int32_t>(c.ids));
+        }
     }
 
     /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the
