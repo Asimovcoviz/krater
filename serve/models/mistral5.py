@@ -155,7 +155,9 @@ class _Renderer(frontend.ChatTemplate):
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
         tools = [t if "function" in t else {"type": "function", "function": t} for t in tools] if tools else tools
         shut = kwargs.pop("thinking_shut", False) and add_generation_prompt and messages and messages[-1].get("role") != "assistant"
-        text = super().render(messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+        # A shut prompt ends with [THINK][/THINK]; earlier assistant turns carry the same empty block, so a growing
+        # conversation keeps the exact prefix the previous turn generated from (prompt cache hit, no boundary mismatch).
+        text = super().render(messages, tools=tools, add_generation_prompt=add_generation_prompt, empty_thinking=shut, **kwargs)
         return text + THINK + THINK_END if shut else text
 
 

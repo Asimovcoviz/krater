@@ -754,6 +754,23 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
 
 // ------------------------------------------------------------------------------------------------ matching
 
+void ConversationStore::each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const {
+    if (!open_) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : entries_)
+        if (e->mine && e->cvec == cvec && e->imgs.empty() && !e->ids.empty()) f(e->ids);
+}
+
+void ConversationStore::each_checkpoint_ids(bool cvec, const std::function<void(std::span<const int32_t>)>& f) const {
+    if (!open_) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : entries_) {
+        if (!e->mine || e->cvec != cvec || !e->imgs.empty() || e->ids.empty()) continue;
+        for (int64_t len : e->checks)
+            if (len > 0 && (size_t) len < e->ids.size()) f(std::span<const int32_t>(e->ids).first((size_t) len));
+    }
+}
+
 ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n,
                                                  const std::vector<ConversationImageKey>& images, bool cvec) const {
     Match best;
